@@ -1,0 +1,17 @@
+# Optional Python dependencies for Better Sidebar advanced previews
+# Better Sidebar 高级文档与图像预览可选 Python 依赖
+#
+# Install via: pip install -r requirements.txt
+
+# PDF 高清分页渲染与文本提取 / PDF rendering & text extraction (pdf_preview.py)
+PyMuPDF>=1.24.0
+
+# Office 文档内联预览 / Office document inline preview (office_preview.py)
+python-docx>=1.1.0
+openpyxl>=3.1.0
+python-pptx>=1.0.0
+
+# 科研/高位深图像转码（TIFF/HEIC/PSD/EXR/RAW 等）/ Scientific & HDR image transcoding (image_preview.py)
+Pillow>=10.0.0
+numpy>=1.26.0
+tifffile>=2024.1.0

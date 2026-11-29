@@ -1,0 +1,21 @@
+{
+  "name": "better-sidebar",
+  "displayName": "Better Sidebar",
+  "version": "1.0.0",
+  "description": "工作区文件树与多格式实时预览/编辑工作台（适配自 dsh-better-sidebar）：在右侧栏常态显示当前工作区目录树、Git 状态及 Markdown/代码/图片/HTML/CSV/PDF/Office 实时预览与在线编辑。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Leo-luxy",
+    "url": "https://github.com/Leo-luxy"
+  },
+  "homepage": "https://github.com/Leo-luxy/agy-better-sidebar",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Leo-luxy/agy-better-sidebar"
+  },
+  "suggestedPrompts": [
+    "在右侧边栏打开 Better Sidebar 查看当前工作区文件",
+    "预览当前项目中的文档和代码结构",
+    "检查当前工作区的文件变更状态"
+  ]
+}

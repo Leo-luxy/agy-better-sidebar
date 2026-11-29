@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Better Sidebar · 文件工作台</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/styles.css?v=20261127a">
+</head>
+<body>
+  <div id="app" class="app layout-split-v">
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="workspace-badge" title="当前工作区">
+          <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M1.5 3.5A1.5 1.5 0 0 1 3 2h3.2l1.3 1.5H13A1.5 1.5 0 0 1 14.5 5v7.5A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5V3.5z" fill="none" stroke="currentColor" stroke-width="1.3"/>
+          </svg>
+        </span>
+        <select id="workspace-select" class="workspace-select" title="切换工作区" aria-label="选择工作区"></select>
+        <span id="git-badge" class="git-badge hidden" title="Git 仓库状态">Git</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-new-file" type="button" class="icon-btn" title="在当前目录新建文件" aria-label="新建文件">
+          <svg class="icon" width="15" height="15" viewBox="0 0 16 16"><path d="M4 1.5h5.5L13 5v9.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 7v4M6 9h4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+        <button id="btn-new-folder" type="button" class="icon-btn" title="在当前目录新建文件夹" aria-label="新建文件夹">
+          <svg class="icon" width="15" height="15" viewBox="0 0 16 16"><path d="M1.5 3.5A1.5 1.5 0 0 1 3 2h3l1.3 1.5H13A1.5 1.5 0 0 1 14.5 5v7.5A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5V3.5z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 6.8v3.6M6.2 8.6h3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+        <button id="btn-toggle-hidden" type="button" class="icon-btn" title="显示/隐藏点文件 (.*)" aria-pressed="false" aria-label="切换隐藏文件">
+          <span class="dotfile-label">.*</span>
+        </button>
+        <button id="btn-refresh" type="button" class="icon-btn" title="刷新目录树" aria-label="刷新">
+          <svg class="icon" width="15" height="15" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v2.7h-2.7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <div class="layout-switch" role="group" aria-label="分栏布局">
+          <button id="btn-layout-v" type="button" class="seg-btn active" data-layout="split-v" title="上下分栏（目录在上，预览在下）">上下</button>
+          <button id="btn-layout-h" type="button" class="seg-btn" data-layout="split-h" title="左右分栏（目录在左，预览在右）">左右</button>
+          <button id="btn-layout-tree" type="button" class="seg-btn" data-layout="tree-only" title="仅显示目录树">目录</button>
+          <button id="btn-layout-preview" type="button" class="seg-btn" data-layout="preview-only" title="全屏预览当前文件">预览</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 搜索栏与新建输入条 -->
+    <div class="subbar">
+      <label class="search-box">
+        <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+          <path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+        <input id="search-input" type="search" placeholder="搜索工作区文件…" autocomplete="off">
+      </label>
+      <span id="workspace-path-label" class="workspace-path-label" title=""></span>
+    </div>
+
+    <div id="inline-create" class="inline-create hidden">
+      <span id="inline-create-label" class="inline-create-label">新建文件：</span>
+      <input id="inline-create-input" type="text" placeholder="输入名称后按回车确认" autocomplete="off">
+      <button id="inline-create-ok" type="button" class="sm-btn primary">确定</button>
+      <button id="inline-create-cancel" type="button" class="sm-btn">取消</button>
+    </div>
+
+    <!-- 主体分栏 -->
+    <main id="workbench" class="workbench">
+      <!-- 左侧/上方：文件树 -->
+      <section id="tree-pane" class="tree-pane" aria-label="工作区文件树">
+        <div id="tree-list" class="tree-list" role="tree"></div>
+      </section>
+
+      <!-- 拖拽分栏线 -->
+      <div id="resizer" class="resizer" role="separator" title="拖动调整分栏比例"></div>
+
+      <!-- 右侧/下方：预览与编辑区 -->
+      <section id="preview-pane" class="preview-pane" aria-label="文件预览与编辑">
+        <div id="preview-empty" class="preview-empty">
+          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <line x1="8" y1="13" x2="16" y2="13"/>
+            <line x1="8" y1="17" x2="13" y2="17"/>
+          </svg>
+          <p class="empty-title">在上方目录点击任意文件即可实时预览</p>
+          <p class="empty-sub">支持代码在线编辑、Markdown（含 SVG 图表与 LaTeX 公式）渲染、HTML 沙箱预览、CSV 表格、多格式图片（PNG/JPG/TIFF/HEIC/PSD 等）/PDF 及 Word/Excel/PPT 内容查看</p>
+        </div>
+
+        <div id="preview-container" class="preview-container hidden">
+          <div class="preview-header">
+            <div class="preview-file-info">
+              <span id="preview-dirty-dot" class="dirty-dot hidden" title="有未保存的修改"></span>
+              <span id="preview-filename" class="preview-filename"></span>
+              <span id="preview-meta" class="preview-meta"></span>
+            </div>
+            <div class="preview-toolbar">
+              <button id="btn-mode-toggle" type="button" class="sm-btn hidden">源码</button>
+              <button id="btn-save" type="button" class="sm-btn primary hidden" title="保存 (Cmd/Ctrl + S)">保存</button>
+              <button id="btn-copy-ref" type="button" class="icon-btn" title="复制 @相对路径（用于对话引用）" aria-label="复制 @引用">@</button>
+              <button id="btn-open-native" type="button" class="icon-btn" title="在 Antigravity 原生标签页打开" aria-label="原生预览">
+                <svg class="icon" width="14" height="14" viewBox="0 0 16 16"><path d="M6 3H3.5A1.5 1.5 0 0 0 2 4.5v8A1.5 1.5 0 0 0 3.5 14h8a1.5 1.5 0 0 0 1.5-1.5V10M9.5 2H14v4.5M14 2 7.5 8.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <button id="btn-reveal" type="button" class="icon-btn" title="在 Finder 中显示" aria-label="在 Finder 中显示">
+                <svg class="icon" width="14" height="14" viewBox="0 0 16 16"><path d="M1.5 4A1.5 1.5 0 0 1 3 2.5h3.2l1.2 1.3H13A1.5 1.5 0 0 1 14.5 5.3v7.2A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5V4z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+              </button>
+              <button id="btn-open-ext" type="button" class="icon-btn" title="用系统默认应用打开" aria-label="系统打开">
+                <svg class="icon" width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6.5 5.8 10.5 8l-4 2.2V5.8z" fill="currentColor"/></svg>
+              </button>
+              <button id="btn-close-preview" type="button" class="icon-btn icon-btn-close" title="关闭预览" aria-label="关闭预览">
+                <svg class="icon" width="14" height="14" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="preview-body" class="preview-body"></div>
+        </div>
+      </section>
+    </main>
+
+    <div id="media-lightbox" class="media-lightbox hidden" role="dialog" aria-modal="true" aria-label="媒体放大查看">
+      <div class="lightbox-toolbar">
+        <span id="lightbox-title" class="lightbox-title"></span>
+        <div class="lightbox-actions">
+          <button type="button" class="sm-btn lb-zoom-btn active" data-zoom="fit">适应</button>
+          <button type="button" class="sm-btn lb-zoom-btn" data-zoom="50">50%</button>
+          <button type="button" class="sm-btn lb-zoom-btn" data-zoom="100">100%</button>
+          <button type="button" class="sm-btn lb-zoom-btn" data-zoom="150">150%</button>
+          <button type="button" class="sm-btn lb-zoom-btn" data-zoom="200">200%</button>
+          <button id="lb-bg-toggle" type="button" class="sm-btn" title="切换画布底色">浅底</button>
+          <button id="lb-close" type="button" class="sm-btn primary" title="关闭 (Esc)">关闭</button>
+        </div>
+      </div>
+      <div id="lightbox-stage" class="lightbox-stage canvas-light"></div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="/vendor/katex/katex.min.js"></script>
+  <script src="/vendor/katex/mhchem.min.js"></script>
+  <script src="/vendor/marked/marked.min.js"></script>
+  <script src="/vendor/dompurify/purify.min.js"></script>
+  <script src="/app.js?v=20261127a"></script>
+</body>
+</html>

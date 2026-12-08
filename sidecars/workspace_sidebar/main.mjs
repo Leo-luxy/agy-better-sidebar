@@ -3,7 +3,7 @@
  *
  * 提供当前工作区目录树、Git 状态、文件名搜索、多格式文件读取/编辑保存及 Finder 快捷操作。
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
@@ -226,6 +226,57 @@ function execFileBufferAsync(file, args, options = {}) {
   });
 }
 
+function runSpawnStdin(cmd, args, text) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
+    let child;
+    try {
+      child = spawn(cmd, args, { stdio: ['pipe', 'ignore', 'pipe'] });
+    } catch (err) {
+      rejectPromise(err);
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      done(rejectPromise, new Error(`${cmd} 写入超时`));
+    }, 3000);
+    let errBuf = '';
+    child.stderr?.on('data', (d) => {
+      errBuf += d.toString('utf-8');
+    });
+    child.on('error', (err) => done(rejectPromise, err));
+    child.on('close', (code) => {
+      if (code === 0) done(resolvePromise, true);
+      else done(rejectPromise, new Error(errBuf.trim() || `${cmd} exited with ${code}`));
+    });
+    child.stdin.end(text, 'utf-8');
+  });
+}
+
+async function copyTextToSystemClipboard(text) {
+  if (process.platform === 'darwin') {
+    await runSpawnStdin('pbcopy', [], text);
+    return;
+  }
+  if (process.platform === 'win32') {
+    await runSpawnStdin('clip', [], text);
+    return;
+  }
+  try {
+    await runSpawnStdin('xclip', ['-selection', 'clipboard'], text);
+  } catch {
+    await runSpawnStdin('xsel', ['--clipboard', '--input'], text);
+  }
+}
+
 const MAX_PDF_WORKERS = 3;
 let activePdfWorkers = 0;
 const pdfTaskQueue = [];
@@ -445,22 +496,160 @@ async function transcodeImageToPng(target, stat, frame = 1, maxDim = 2400) {
   return taskPromise;
 }
 
-/** 获取指定工作区的 Git 状态映射表（使用 core.quotepath=false 正确处理中文文件名）。 */
-async function getGitStatus(root) {
+const gitSummaryCache = new Map();
+const GIT_CACHE_TTL_MS = 1500;
+const MAX_DIFF_TEXT_CHARS = 1024 * 1024;
+const MAX_UNTRACKED_DIFF_BYTES = 512 * 1024;
+
+function invalidateGitCache(root) {
+  if (!root) return;
+  gitSummaryCache.delete(root);
+  try {
+    gitSummaryCache.delete(realpathSync(root));
+  } catch {}
+}
+
+async function hasGitHead(root) {
+  const { err } = await execFileAsync('git', ['-C', root, 'rev-parse', '--verify', 'HEAD']);
+  return !err;
+}
+
+async function getGitBranchInfo(root) {
+  if (!existsSync(join(root, '.git'))) {
+    return { isGitRepo: false, branch: '', branches: [] };
+  }
+  const [symRes, refsRes] = await Promise.all([
+    execFileAsync('git', ['-C', root, 'symbolic-ref', '--short', 'HEAD']),
+    execFileAsync('git', ['-C', root, 'for-each-ref', '--sort=-committerdate', '--format=%(refname:short)', 'refs/heads']),
+  ]);
+
+  let branch = symRes.err ? '' : symRes.stdout.trim();
+  if (!branch) {
+    const revRes = await execFileAsync('git', ['-C', root, 'rev-parse', '--short', 'HEAD']);
+    if (!revRes.err && revRes.stdout.trim()) {
+      branch = `HEAD@${revRes.stdout.trim()}`;
+    } else {
+      try {
+        const headRaw = readFileSync(join(root, '.git', 'HEAD'), 'utf-8').trim();
+        const m = headRaw.match(/^ref:\s*refs\/heads\/(.+)$/);
+        branch = m ? m[1].trim() : 'main';
+      } catch {
+        branch = 'main';
+      }
+    }
+  }
+
+  const branchSet = new Set();
+  const branches = [];
+  if (!refsRes.err && refsRes.stdout) {
+    for (const line of refsRes.stdout.split('\n')) {
+      const b = line.trim();
+      if (b && !branchSet.has(b)) {
+        branchSet.add(b);
+        branches.push(b);
+      }
+    }
+  }
+  if (branch && !branch.startsWith('HEAD@') && !branchSet.has(branch)) {
+    branches.unshift(branch);
+  }
+  return { isGitRepo: true, branch, branches };
+}
+
+function parseNumstatOutput(stdout, map) {
+  for (const line of (stdout || '').split('\n')) {
+    if (!line) continue;
+    const parts = line.split('\t');
+    if (parts.length < 3) continue;
+    const addRaw = parts[0].trim();
+    const delRaw = parts[1].trim();
+    let filePart = parts.slice(2).join('\t').trim();
+    if (filePart.includes(' => ')) {
+      filePart = filePart.replace(/\{[^}]*?\s=>\s([^}]*?)\}/g, '$1');
+      if (filePart.includes(' => ')) {
+        filePart = filePart.split(' => ').pop().trim();
+      }
+    }
+    if (filePart.startsWith('"') && filePart.endsWith('"')) {
+      filePart = filePart.slice(1, -1);
+    }
+    const isBinary = addRaw === '-' || delRaw === '-';
+    const additions = isBinary ? 0 : Number.parseInt(addRaw, 10) || 0;
+    const deletions = isBinary ? 0 : Number.parseInt(delRaw, 10) || 0;
+    const prev = map.get(filePart);
+    if (prev) {
+      map.set(filePart, {
+        additions: prev.additions + additions,
+        deletions: prev.deletions + deletions,
+        isBinary: prev.isBinary || isBinary,
+      });
+    } else {
+      map.set(filePart, { additions, deletions, isBinary });
+    }
+  }
+}
+
+async function getGitNumstatMap(root, hasHead) {
+  const map = new Map();
+  if (hasHead) {
+    const res = await execFileAsync(
+      'git',
+      ['-C', root, '-c', 'core.quotepath=false', 'diff', 'HEAD', '--numstat'],
+      { maxBuffer: 4 * 1024 * 1024 }
+    );
+    if (!res.err) parseNumstatOutput(res.stdout, map);
+    return map;
+  }
+  const [stagedRes, unstagedRes] = await Promise.all([
+    execFileAsync('git', ['-C', root, '-c', 'core.quotepath=false', 'diff', '--cached', '--numstat'], { maxBuffer: 4 * 1024 * 1024 }),
+    execFileAsync('git', ['-C', root, '-c', 'core.quotepath=false', 'diff', '--numstat'], { maxBuffer: 4 * 1024 * 1024 }),
+  ]);
+  if (!stagedRes.err) parseNumstatOutput(stagedRes.stdout, map);
+  if (!unstagedRes.err) parseNumstatOutput(unstagedRes.stdout, map);
+  return map;
+}
+
+/** 获取指定工作区的完整 Git 摘要（含分支、按修改时间排序的未提交变更列表与增删行数统计）。 */
+async function getGitSummary(root, force = false) {
   const gitDir = join(root, '.git');
   if (!existsSync(gitDir)) {
-    return { isGitRepo: false, statuses: {} };
+    return { isGitRepo: false, branch: '', branches: [], statuses: {}, changeCount: 0, changes: [] };
   }
-  const { err, stdout } = await execFileAsync(
-    'git',
-    ['-C', root, '-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
-    { maxBuffer: 2 * 1024 * 1024 }
-  );
-  if (err) {
-    return { isGitRepo: true, statuses: {} };
+
+  const cached = gitSummaryCache.get(root);
+  if (!force && cached && Date.now() - cached.ts < GIT_CACHE_TTL_MS) {
+    return cached.data;
   }
+
+  const [branchInfo, hasHead, statusRes] = await Promise.all([
+    getGitBranchInfo(root),
+    hasGitHead(root),
+    execFileAsync(
+      'git',
+      ['-C', root, '-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+      { maxBuffer: 2 * 1024 * 1024 }
+    ),
+  ]);
+
+  if (statusRes.err) {
+    const fallback = {
+      isGitRepo: true,
+      branch: branchInfo.branch,
+      branches: branchInfo.branches,
+      statuses: {},
+      changeCount: 0,
+      changes: [],
+    };
+    gitSummaryCache.set(root, { ts: Date.now(), data: fallback });
+    return fallback;
+  }
+
+  const numstatMap = await getGitNumstatMap(root, hasHead);
   const statuses = {};
-  for (const line of stdout.split('\n')) {
+  const changes = [];
+  const seenRel = new Set();
+
+  for (const line of statusRes.stdout.split('\n')) {
     if (!line || line.length < 4) continue;
     const code = line.slice(0, 2);
     let filePart = line.slice(3).trim();
@@ -470,14 +659,198 @@ async function getGitStatus(root) {
     if (filePart.startsWith('"') && filePart.endsWith('"')) {
       filePart = filePart.slice(1, -1);
     }
+    if (!filePart || seenRel.has(filePart)) continue;
+    seenRel.add(filePart);
+
     let label = 'M';
     if (code === '??') label = 'U';
     else if (code.includes('A')) label = 'A';
     else if (code.includes('D')) label = 'D';
     else if (code.includes('R')) label = 'R';
     statuses[filePart] = label;
+
+    const fullPath = join(root, filePart);
+    let size = 0;
+    let mtime = 0;
+    let existsOnDisk = false;
+    try {
+      const st = statSync(fullPath);
+      if (st.isFile()) {
+        size = st.size;
+        mtime = st.mtimeMs;
+        existsOnDisk = true;
+      }
+    } catch {}
+
+    let additions = 0;
+    let deletions = 0;
+    let isBinary = false;
+    const statEntry = numstatMap.get(filePart);
+    if (statEntry) {
+      additions = statEntry.additions;
+      deletions = statEntry.deletions;
+      isBinary = statEntry.isBinary;
+    } else if (label === 'U' && existsOnDisk) {
+      if (size > MAX_UNTRACKED_DIFF_BYTES) {
+        isBinary = true;
+      } else {
+        try {
+          const buf = readFileSync(fullPath);
+          if (looksBinary(buf)) {
+            isBinary = true;
+          } else {
+            const text = buf.toString('utf-8').replace(/\r\n?/g, '\n');
+            additions = text.length === 0 ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+          }
+        } catch {}
+      }
+    }
+
+    changes.push({
+      name: basename(fullPath),
+      path: fullPath,
+      relPath: filePart,
+      uri: pathToFileURL(fullPath).href,
+      ext: extname(fullPath).toLowerCase(),
+      isDir: false,
+      gitStatus: label,
+      staged: code[0] !== ' ' && code[0] !== '?',
+      unstaged: code[1] !== ' ',
+      mtime,
+      size,
+      additions,
+      deletions,
+      isBinary,
+    });
   }
-  return { isGitRepo: true, statuses };
+
+  // 严格按修改时间倒序排列（已删除或 mtime 相同的文件按相对路径排序）
+  changes.sort((a, b) => (b.mtime - a.mtime) || a.relPath.localeCompare(b.relPath, 'zh-CN'));
+
+  const result = {
+    isGitRepo: true,
+    branch: branchInfo.branch,
+    branches: branchInfo.branches,
+    statuses,
+    changeCount: changes.length,
+    changes,
+  };
+  gitSummaryCache.set(root, { ts: Date.now(), data: result });
+  return result;
+}
+
+/** 获取指定工作区的 Git 状态映射表（兼容封装）。 */
+async function getGitStatus(root, force = false) {
+  return getGitSummary(root, force);
+}
+
+function buildUntrackedUnifiedDiff(relPath, targetPath) {
+  if (!existsSync(targetPath)) return '';
+  let st;
+  try {
+    st = statSync(targetPath);
+  } catch {
+    return '';
+  }
+  if (!st.isFile()) return '';
+  if (st.size > MAX_UNTRACKED_DIFF_BYTES) {
+    return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,1 @@\n+ [新文件体积 ${Math.round(st.size / 1024)} KB，超过 512 KB 阈值，已省略行级 Diff]\n`;
+  }
+  const buf = readFileSync(targetPath);
+  if (looksBinary(buf)) {
+    return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\nBinary files /dev/null and b/${relPath} differ\n`;
+  }
+  const text = buf.toString('utf-8').replace(/\r\n?/g, '\n');
+  if (text.length === 0) {
+    return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n`;
+  }
+  const lines = text.split('\n');
+  if (text.endsWith('\n')) lines.pop();
+  const body = lines.map((l) => `+${l}`).join('\n');
+  return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n${body}\n`;
+}
+
+async function getGitDiffText(root, targetRelPath = '') {
+  const summary = await getGitSummary(root, true);
+  if (!summary.isGitRepo) {
+    return { ok: true, mode: targetRelPath ? 'file' : 'all', branch: '', changeCount: 0, diff: '', truncated: false };
+  }
+  const hasHead = await hasGitHead(root);
+
+  if (targetRelPath) {
+    const status = summary.statuses[targetRelPath] || '';
+    let diff = '';
+    if (status === 'U') {
+      diff = buildUntrackedUnifiedDiff(targetRelPath, join(root, targetRelPath));
+    } else if (hasHead) {
+      const res = await execFileAsync(
+        'git',
+        ['-C', root, '-c', 'core.quotepath=false', 'diff', 'HEAD', '-U3', '--', targetRelPath],
+        { maxBuffer: 6 * 1024 * 1024, timeout: 15000 }
+      );
+      diff = res.err ? '' : res.stdout;
+    } else {
+      const [stagedRes, unstagedRes] = await Promise.all([
+        execFileAsync('git', ['-C', root, '-c', 'core.quotepath=false', 'diff', '--cached', '-U3', '--', targetRelPath], { maxBuffer: 4 * 1024 * 1024 }),
+        execFileAsync('git', ['-C', root, '-c', 'core.quotepath=false', 'diff', '-U3', '--', targetRelPath], { maxBuffer: 4 * 1024 * 1024 }),
+      ]);
+      diff = [stagedRes.err ? '' : stagedRes.stdout, unstagedRes.err ? '' : unstagedRes.stdout].filter(Boolean).join('\n');
+    }
+    let truncated = false;
+    if (diff.length > MAX_DIFF_TEXT_CHARS) {
+      diff = diff.slice(0, MAX_DIFF_TEXT_CHARS);
+      truncated = true;
+    }
+    return {
+      ok: true,
+      mode: 'file',
+      relPath: targetRelPath,
+      gitStatus: status,
+      branch: summary.branch,
+      changeCount: summary.changeCount,
+      diff,
+      truncated,
+    };
+  }
+
+  let chunks = [];
+  if (hasHead) {
+    const res = await execFileAsync(
+      'git',
+      ['-C', root, '-c', 'core.quotepath=false', 'diff', 'HEAD', '-U3'],
+      { maxBuffer: 8 * 1024 * 1024, timeout: 20000 }
+    );
+    if (!res.err && res.stdout) chunks.push(res.stdout);
+  } else {
+    const [stagedRes, unstagedRes] = await Promise.all([
+      execFileAsync('git', ['-C', root, '-c', 'core.quotepath=false', 'diff', '--cached', '-U3'], { maxBuffer: 6 * 1024 * 1024 }),
+      execFileAsync('git', ['-C', root, '-c', 'core.quotepath=false', 'diff', '-U3'], { maxBuffer: 6 * 1024 * 1024 }),
+    ]);
+    if (!stagedRes.err && stagedRes.stdout) chunks.push(stagedRes.stdout);
+    if (!unstagedRes.err && unstagedRes.stdout) chunks.push(unstagedRes.stdout);
+  }
+
+  for (const ch of summary.changes) {
+    if (ch.gitStatus === 'U') {
+      const uDiff = buildUntrackedUnifiedDiff(ch.relPath, ch.path);
+      if (uDiff) chunks.push(uDiff);
+    }
+  }
+
+  let diff = chunks.join('\n').trim();
+  let truncated = false;
+  if (diff.length > MAX_DIFF_TEXT_CHARS) {
+    diff = diff.slice(0, MAX_DIFF_TEXT_CHARS);
+    truncated = true;
+  }
+  return {
+    ok: true,
+    mode: 'all',
+    branch: summary.branch,
+    changeCount: summary.changeCount,
+    diff,
+    truncated,
+  };
 }
 
 function isSubpathGitDirty(relDir, gitStatuses) {
@@ -694,7 +1067,7 @@ if (existsSync(katexFontsDir)) {
 
 app.api(
   '/api/workspaces',
-  (data) => {
+  async (data) => {
     let rawUris = [];
     if (typeof data.uris === 'string' && data.uris.trim()) {
       try {
@@ -729,6 +1102,13 @@ app.api(
         }
       }
     }
+    await Promise.all(
+      workspaces.map(async (ws) => {
+        const info = await getGitBranchInfo(ws.path);
+        ws.isGitRepo = info.isGitRepo;
+        ws.branch = info.branch;
+      })
+    );
     return { workspaces };
   },
   'GET'
@@ -740,6 +1120,7 @@ app.api(
     const rootInput = typeof data.root === 'string' ? data.root : '';
     const dirInput = typeof data.dir === 'string' && data.dir ? data.dir : rootInput;
     const showHidden = data.showHidden === '1' || data.showHidden === 'true';
+    const forceGit = data.force === '1' || data.force === 'true';
 
     const resolved = resolveInsideRoot(rootInput, dirInput);
     if (!resolved) {
@@ -750,11 +1131,117 @@ app.api(
     }
 
     const { root, target: dir } = resolved;
-    const { isGitRepo, statuses } = await getGitStatus(root);
-    const items = listDirectory(root, dir, showHidden, statuses);
-    return { root, dir, isGitRepo, items };
+    const summary = await getGitSummary(root, forceGit);
+    const items = listDirectory(root, dir, showHidden, summary.statuses);
+    return {
+      root,
+      dir,
+      isGitRepo: summary.isGitRepo,
+      branch: summary.branch,
+      branches: summary.branches,
+      changeCount: summary.changeCount,
+      changes: summary.changes,
+      items,
+    };
   },
   'GET'
+);
+
+app.api(
+  '/api/git/status',
+  async (data) => {
+    const rootInput = typeof data.root === 'string' ? data.root : '';
+    const validRoot = registerRoot(rootInput);
+    if (!validRoot) {
+      return new Response(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
+        status: 400,
+        contentType: 'application/json',
+      });
+    }
+    const force = data.force === '1' || data.force === 'true';
+    const summary = await getGitSummary(validRoot, force);
+    return { root: validRoot, ...summary };
+  },
+  'GET'
+);
+
+app.api(
+  '/api/git/diff',
+  async (data) => {
+    const rootInput = typeof data.root === 'string' ? data.root : '';
+    const pathInput = typeof data.path === 'string' ? data.path.trim() : '';
+    const validRoot = registerRoot(rootInput);
+    if (!validRoot) {
+      return new Response(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
+        status: 400,
+        contentType: 'application/json',
+      });
+    }
+
+    let relPath = '';
+    if (pathInput) {
+      const resolved = resolveInsideRoot(validRoot, pathInput);
+      if (!resolved) {
+        return new Response(JSON.stringify({ error: '路径超出工作区范围' }), {
+          status: 400,
+          contentType: 'application/json',
+        });
+      }
+      relPath = relative(resolved.root, resolved.target).split(sep).join('/');
+    }
+
+    return getGitDiffText(validRoot, relPath);
+  },
+  'GET'
+);
+
+app.api(
+  '/api/git/checkout',
+  async (data) => {
+    const rootInput = typeof data.root === 'string' ? data.root : '';
+    const targetBranch = typeof data.branch === 'string' ? data.branch.trim() : '';
+    const validRoot = registerRoot(rootInput);
+    if (!validRoot) {
+      return new Response(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
+        status: 400,
+        contentType: 'application/json',
+      });
+    }
+    if (!targetBranch || targetBranch.startsWith('-')) {
+      return new Response(JSON.stringify({ error: '无效的分支名称' }), {
+        status: 400,
+        contentType: 'application/json',
+      });
+    }
+
+    const branchInfo = await getGitBranchInfo(validRoot);
+    if (!branchInfo.isGitRepo) {
+      return new Response(JSON.stringify({ error: '当前目录不是 Git 仓库' }), {
+        status: 400,
+        contentType: 'application/json',
+      });
+    }
+    if (!branchInfo.branches.includes(targetBranch)) {
+      return new Response(JSON.stringify({ error: `本地分支不存在：${targetBranch}` }), {
+        status: 404,
+        contentType: 'application/json',
+      });
+    }
+
+    const res = await execFileAsync('git', ['-C', validRoot, 'checkout', targetBranch], { timeout: 15000 });
+    if (res.err) {
+      const msg = res.stderr.trim() || res.stdout.trim() || res.err.message || '切换分支失败';
+      return new Response(JSON.stringify({ error: msg }), {
+        status: 409,
+        contentType: 'application/json',
+      });
+    }
+
+    invalidateGitCache(validRoot);
+    const summary = await getGitSummary(validRoot, true);
+    return { ok: true, root: validRoot, ...summary };
+  },
+  'POST'
 );
 
 app.api(
@@ -1188,6 +1675,7 @@ app.api(
       return new Response(JSON.stringify({ error: '非法路径' }), { status: 400, contentType: 'application/json' });
     }
     writeFileSync(resolved.target, content, 'utf-8');
+    invalidateGitCache(resolved.root);
     const st = statSync(resolved.target);
     return { ok: true, size: st.size, mtime: st.mtimeMs };
   },
@@ -1201,6 +1689,25 @@ app.api(
     const pathInput = typeof data.path === 'string' ? data.path : '';
     const action = typeof data.action === 'string' ? data.action : '';
     const name = typeof data.name === 'string' ? data.name.trim() : '';
+
+    if (action === 'copyText') {
+      const text = typeof data.text === 'string' ? data.text : '';
+      if (!text || text.length > 200000) {
+        return new Response(JSON.stringify({ error: '剪贴板内容为空或超出限制' }), {
+          status: 400,
+          contentType: 'application/json',
+        });
+      }
+      try {
+        await copyTextToSystemClipboard(text);
+        return { ok: true };
+      } catch (err) {
+        return new Response(JSON.stringify({ error: err.message || '写入系统剪贴板失败' }), {
+          status: 500,
+          contentType: 'application/json',
+        });
+      }
+    }
 
     const resolved = resolveInsideRoot(rootInput, pathInput);
     if (!resolved) {
@@ -1247,6 +1754,7 @@ app.api(
       } else {
         writeFileSync(newPath, '', 'utf-8');
       }
+      invalidateGitCache(root);
       return { ok: true, path: newPath, relPath: relative(root, newPath).split(sep).join('/') };
     }
     if (action === 'rename') {
@@ -1261,6 +1769,7 @@ app.api(
         });
       }
       renameSync(target, newPath);
+      invalidateGitCache(root);
       return { ok: true, path: newPath, relPath: relative(root, newPath).split(sep).join('/') };
     }
 

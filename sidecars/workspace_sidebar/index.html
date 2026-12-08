@@ -6,10 +6,10 @@
   <title>Better Sidebar · 文件工作台</title>
   <script src="/preload.js"></script>
   <link rel="stylesheet" href="/vendor/katex/katex.min.css">
-  <link rel="stylesheet" href="/styles.css?v=20261127a">
+  <link rel="stylesheet" href="/styles.css?v=20261208c">
 </head>
 <body>
-  <div id="app" class="app layout-split-v">
+  <div id="app" class="app layout-split-h">
     <!-- 顶部栏 -->
     <header class="topbar">
       <div class="topbar-left">
@@ -18,8 +18,8 @@
             <path d="M1.5 3.5A1.5 1.5 0 0 1 3 2h3.2l1.3 1.5H13A1.5 1.5 0 0 1 14.5 5v7.5A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5V3.5z" fill="none" stroke="currentColor" stroke-width="1.3"/>
           </svg>
         </span>
-        <select id="workspace-select" class="workspace-select" title="切换工作区" aria-label="选择工作区"></select>
-        <span id="git-badge" class="git-badge hidden" title="Git 仓库状态">Git</span>
+        <select id="workspace-select" class="workspace-select" title="切换工作区或 Git 分支" aria-label="切换工作区或 Git 分支"></select>
+        <button id="git-badge" type="button" class="git-badge hidden" aria-pressed="false" title="点击切换查看当前分支未提交变更与 Diff">Git · 0</button>
       </div>
       <div class="topbar-actions">
         <button id="btn-new-file" type="button" class="icon-btn" title="在当前目录新建文件" aria-label="新建文件">
@@ -35,8 +35,8 @@
           <svg class="icon" width="15" height="15" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v2.7h-2.7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <div class="layout-switch" role="group" aria-label="分栏布局">
-          <button id="btn-layout-v" type="button" class="seg-btn active" data-layout="split-v" title="上下分栏（目录在上，预览在下）">上下</button>
-          <button id="btn-layout-h" type="button" class="seg-btn" data-layout="split-h" title="左右分栏（目录在左，预览在右）">左右</button>
+          <button id="btn-layout-h" type="button" class="seg-btn active" data-layout="split-h" title="左右分栏（目录在左，预览在右）">左右</button>
+          <button id="btn-layout-v" type="button" class="seg-btn" data-layout="split-v" title="上下分栏（目录在上，预览在下）">上下</button>
           <button id="btn-layout-tree" type="button" class="seg-btn" data-layout="tree-only" title="仅显示目录树">目录</button>
           <button id="btn-layout-preview" type="button" class="seg-btn" data-layout="preview-only" title="全屏预览当前文件">预览</button>
         </div>
@@ -81,11 +81,17 @@
             <line x1="8" y1="13" x2="16" y2="13"/>
             <line x1="8" y1="17" x2="13" y2="17"/>
           </svg>
-          <p class="empty-title">在上方目录点击任意文件即可实时预览</p>
+          <p class="empty-title">在目录树点击任意文件即可实时预览</p>
           <p class="empty-sub">支持代码在线编辑、Markdown（含 SVG 图表与 LaTeX 公式）渲染、HTML 沙箱预览、CSV 表格、多格式图片（PNG/JPG/TIFF/HEIC/PSD 等）/PDF 及 Word/Excel/PPT 内容查看</p>
         </div>
 
         <div id="preview-container" class="preview-container hidden">
+          <div id="tab-bar-wrap" class="tab-bar-wrap hidden">
+            <div id="tab-bar" class="tab-bar" role="tablist" aria-label="已打开文件标签页"></div>
+            <button id="btn-close-all-tabs" type="button" class="icon-btn tab-bar-action hidden" title="关闭全部标签页" aria-label="关闭全部标签页">
+              <svg class="icon" width="13" height="13" viewBox="0 0 16 16"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+          </div>
           <div class="preview-header">
             <div class="preview-file-info">
               <span id="preview-dirty-dot" class="dirty-dot hidden" title="有未保存的修改"></span>
@@ -93,9 +99,10 @@
               <span id="preview-meta" class="preview-meta"></span>
             </div>
             <div class="preview-toolbar">
+              <button id="btn-diff-toggle" type="button" class="sm-btn hidden" title="查看该文件的 Git 未提交 Diff">Diff</button>
               <button id="btn-mode-toggle" type="button" class="sm-btn hidden">源码</button>
               <button id="btn-save" type="button" class="sm-btn primary hidden" title="保存 (Cmd/Ctrl + S)">保存</button>
-              <button id="btn-copy-ref" type="button" class="icon-btn" title="复制 @相对路径（用于对话引用）" aria-label="复制 @引用">@</button>
+              <button id="btn-copy-ref" type="button" class="icon-btn" title="复制 @相对路径（在主对话框 Cmd+V 粘贴引用）" aria-label="复制 @引用">@</button>
               <button id="btn-open-native" type="button" class="icon-btn" title="在 Antigravity 原生标签页打开" aria-label="原生预览">
                 <svg class="icon" width="14" height="14" viewBox="0 0 16 16"><path d="M6 3H3.5A1.5 1.5 0 0 0 2 4.5v8A1.5 1.5 0 0 0 3.5 14h8a1.5 1.5 0 0 0 1.5-1.5V10M9.5 2H14v4.5M14 2 7.5 8.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
@@ -104,9 +111,6 @@
               </button>
               <button id="btn-open-ext" type="button" class="icon-btn" title="用系统默认应用打开" aria-label="系统打开">
                 <svg class="icon" width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6.5 5.8 10.5 8l-4 2.2V5.8z" fill="currentColor"/></svg>
-              </button>
-              <button id="btn-close-preview" type="button" class="icon-btn icon-btn-close" title="关闭预览" aria-label="关闭预览">
-                <svg class="icon" width="14" height="14" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
               </button>
             </div>
           </div>
@@ -139,6 +143,6 @@
   <script src="/vendor/katex/mhchem.min.js"></script>
   <script src="/vendor/marked/marked.min.js"></script>
   <script src="/vendor/dompurify/purify.min.js"></script>
-  <script src="/app.js?v=20261127a"></script>
+  <script src="/app.js?v=20261208d"></script>
 </body>
 </html>

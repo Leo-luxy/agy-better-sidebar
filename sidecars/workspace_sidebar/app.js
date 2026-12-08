@@ -5,37 +5,57 @@
   const apiFetch = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
   const $ = (id) => document.getElementById(id);
 
+  const PREFS_VERSION = '2';
+
+  function migrateLayoutPrefs() {
+    if (localStorage.getItem('bs_prefs_version') === PREFS_VERSION) return;
+    const oldLayout = localStorage.getItem('bs_layout');
+    if (!oldLayout || oldLayout === 'split-v') {
+      localStorage.removeItem('bs_layout');
+    }
+    localStorage.removeItem('bs_last_split_layout');
+    const oldPctH = localStorage.getItem('bs_pct_h');
+    if (oldPctH && Number(oldPctH) > 30) {
+      localStorage.removeItem('bs_pct_h');
+    }
+    localStorage.setItem('bs_prefs_version', PREFS_VERSION);
+  }
+  migrateLayoutPrefs();
+
   const STATE = {
     workspaces: [],
     currentRoot: '',
     currentDir: '',
     isGitRepo: false,
+    gitBranch: '',
+    gitBranches: [],
+    gitChangeCount: 0,
+    gitChanges: [],
+    gitChangesMode: false,
+    gitStatuses: {},
+    lastGitSig: '',
     showHidden: localStorage.getItem('bs_show_hidden') === '1',
-    layout: localStorage.getItem('bs_layout') || 'split-v',
+    layout: localStorage.getItem('bs_layout') || 'split-h',
     lastSplitLayout:
       localStorage.getItem('bs_last_split_layout') ||
-      (localStorage.getItem('bs_layout') === 'split-h' ? 'split-h' : 'split-v'),
+      (localStorage.getItem('bs_layout') === 'split-v' ? 'split-v' : 'split-h'),
     expandedDirs: new Set(),
     dirCache: new Map(), // dirPath -> items[]
     searchQuery: '',
     searchResults: null,
-    selectedFile: null, // { path, relPath, uri, kind, ... }
-    editorDirty: false,
-    editorText: '',
-    viewMode: 'preview', // 'preview' | 'edit'
-    imageZoom: 'fit',
-    imageFrame: 1,
-    imageRenderToken: 0,
-    pdfZoom: 'fit',
-    pdfPage: 1,
-    pdfTextMode: false,
-    pdfRenderToken: 0,
-    activeSheetIdx: 0,
+    tabs: [], // 已打开标签页列表
+    activeTabPath: null,
+    openingPaths: new Map(), // path -> Promise，防止快速双击重复打开
+    selectedFile: null, // 当前激活标签页的 file 引用（兼容文件树与工具栏）
     createKind: null, // 'touch' | 'mkdir' | null
     toastTimer: null,
     refreshTimer: null,
     lastTreeSig: '',
   };
+
+  const GIT_ALL_DIFF_PREFIX = '__git_all_diff__::';
+  const isAllDiffPath = (p) => typeof p === 'string' && p.startsWith(GIT_ALL_DIFF_PREFIX);
+  const getAllDiffPath = (root) => `${GIT_ALL_DIFF_PREFIX}${root || ''}`;
 
   const LIGHTBOX_STATE = {
     open: false,
@@ -101,6 +121,24 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
+  function formatRelativeMtime(mtime, isDeleted = false) {
+    if (isDeleted || !mtime) return '已删';
+    const diffMs = Date.now() - mtime;
+    if (diffMs < 60 * 1000) return '刚刚';
+    if (diffMs < 60 * 60 * 1000) return `${Math.max(1, Math.floor(diffMs / 60000))}m`;
+    const d = new Date(mtime);
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    if (
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate()
+    ) {
+      return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
   const IMAGE_ICON_EXTS = new Set([
     '.png', '.jpg', '.jpeg', '.jfif', '.pjpeg', '.pjp', '.gif', '.webp', '.svg', '.bmp', '.ico', '.avif',
     '.tif', '.tiff', '.heic', '.heif', '.jp2', '.j2k', '.jpx', '.psd', '.tga', '.icns',
@@ -161,6 +199,14 @@
 
   // ---------- 布局管理 ----------
   function applyLayout(layout) {
+    const prevLayout = STATE.layout;
+    if (prevLayout !== 'tree-only' && layout === 'tree-only') {
+      for (const tab of STATE.tabs) {
+        captureTabScroll(tab);
+        tab.needsScrollRestore = true;
+      }
+    }
+
     STATE.layout = layout;
     localStorage.setItem('bs_layout', layout);
     if (layout === 'split-v' || layout === 'split-h') {
@@ -176,6 +222,14 @@
     const pct = localStorage.getItem(layout === 'split-h' ? 'bs_pct_h' : 'bs_pct_v');
     if (pct) $('workbench').style.setProperty('--split-pct', `${pct}%`);
     else $('workbench').style.removeProperty('--split-pct');
+
+    if (prevLayout === 'tree-only' && layout !== 'tree-only') {
+      const activeTab = getActiveTab();
+      if (activeTab) {
+        restoreTabScroll(activeTab);
+        activeTab.needsScrollRestore = false;
+      }
+    }
   }
 
   function initResizer() {
@@ -200,7 +254,7 @@
         localStorage.setItem('bs_pct_v', pct.toFixed(1));
       } else {
         pct = ((e.clientX - rect.left) / rect.width) * 100;
-        pct = Math.max(20, Math.min(78, pct));
+        pct = Math.max(14, Math.min(70, pct));
         localStorage.setItem('bs_pct_h', pct.toFixed(1));
       }
       wb.style.setProperty('--split-pct', `${pct.toFixed(1)}%`);
@@ -213,35 +267,136 @@
     });
   }
 
-  // ---------- 工作区与文件树 ----------
+  // ---------- 工作区、Git 状态与文件树 ----------
+  function renderWorkspaceSelect() {
+    const select = $('workspace-select');
+    if (!select) return;
+    select.innerHTML = '';
+
+    if (STATE.workspaces.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '未检测到工作区';
+      select.appendChild(opt);
+      return;
+    }
+
+    const curWs = STATE.workspaces.find((w) => w.path === STATE.currentRoot) || STATE.workspaces[0];
+    if (STATE.isGitRepo && STATE.gitBranch && curWs) {
+      const branchGroup = document.createElement('optgroup');
+      branchGroup.label = 'Git 分支';
+      const branchList = [...STATE.gitBranches];
+      if (!branchList.includes(STATE.gitBranch)) {
+        branchList.unshift(STATE.gitBranch);
+      }
+      for (const b of branchList) {
+        const opt = document.createElement('option');
+        opt.value = `branch::${b}`;
+        opt.textContent = `${curWs.name}·${b}`;
+        branchGroup.appendChild(opt);
+      }
+      select.appendChild(branchGroup);
+
+      if (STATE.workspaces.length > 1) {
+        const wsGroup = document.createElement('optgroup');
+        wsGroup.label = '切换工作区';
+        for (const ws of STATE.workspaces) {
+          if (ws.path === curWs.path) continue;
+          const opt = document.createElement('option');
+          opt.value = `ws::${ws.path}`;
+          opt.textContent = ws.isGitRepo && ws.branch ? `${ws.name}·${ws.branch}` : ws.name;
+          wsGroup.appendChild(opt);
+        }
+        select.appendChild(wsGroup);
+      }
+      select.value = `branch::${STATE.gitBranch}`;
+      select.title = `当前工作区：${curWs.name} | 分支：${STATE.gitBranch}`;
+      return;
+    }
+
+    for (const ws of STATE.workspaces) {
+      const opt = document.createElement('option');
+      opt.value = `ws::${ws.path}`;
+      const baseLabel = ws.isGitRepo && ws.branch ? `${ws.name}·${ws.branch}` : ws.name;
+      opt.textContent = ws.isFallback ? `${baseLabel} (默认)` : baseLabel;
+      select.appendChild(opt);
+    }
+    select.value = `ws::${STATE.currentRoot || curWs.path}`;
+    select.title = curWs ? `当前工作区：${curWs.name}` : '切换工作区';
+  }
+
+  function updateGitBadge() {
+    const badge = $('git-badge');
+    if (!badge) return;
+    if (!STATE.isGitRepo) {
+      badge.classList.add('hidden');
+      return;
+    }
+    badge.classList.remove('hidden');
+    badge.textContent = `Git · ${STATE.gitChangeCount}`;
+    badge.classList.toggle('has-changes', STATE.gitChangeCount > 0);
+    badge.classList.toggle('active', STATE.gitChangesMode);
+    badge.setAttribute('aria-pressed', String(STATE.gitChangesMode));
+    badge.title = STATE.gitChangesMode
+      ? '点击返回完整文件目录树'
+      : `点击查看当前分支 (${STATE.gitBranch || 'Git'}) 未提交变更 (${STATE.gitChangeCount}) 与红绿 Diff`;
+  }
+
+  function syncGitMetaFromResponse(data) {
+    if (!data || typeof data.isGitRepo !== 'boolean') return;
+    const prevBranch = STATE.gitBranch;
+    const prevBranchesKey = STATE.gitBranches.join('\0');
+    const prevIsGit = STATE.isGitRepo;
+
+    STATE.isGitRepo = !!data.isGitRepo;
+    STATE.gitBranch = typeof data.branch === 'string' ? data.branch : '';
+    STATE.gitBranches = Array.isArray(data.branches) ? data.branches : [];
+    STATE.gitChanges = Array.isArray(data.changes) ? data.changes : [];
+    STATE.gitChangeCount = Number.isFinite(data.changeCount) ? data.changeCount : STATE.gitChanges.length;
+
+    const nextStatuses = {};
+    for (const ch of STATE.gitChanges) {
+      if (ch && ch.relPath) nextStatuses[ch.relPath] = ch.gitStatus || 'M';
+    }
+    STATE.gitStatuses = nextStatuses;
+
+    const curWs = STATE.workspaces.find((w) => w.path === STATE.currentRoot);
+    if (curWs) {
+      curWs.isGitRepo = STATE.isGitRepo;
+      curWs.branch = STATE.gitBranch;
+    }
+
+    if (!STATE.isGitRepo && STATE.gitChangesMode) {
+      STATE.gitChangesMode = false;
+    }
+
+    if (
+      prevIsGit !== STATE.isGitRepo ||
+      prevBranch !== STATE.gitBranch ||
+      prevBranchesKey !== STATE.gitBranches.join('\0')
+    ) {
+      renderWorkspaceSelect();
+    }
+    updateGitBadge();
+  }
+
   async function loadWorkspaces(uris = []) {
     try {
       const data = await apiGet('/api/workspaces', { uris: JSON.stringify(uris || []) });
       STATE.workspaces = data.workspaces || [];
-      const select = $('workspace-select');
-      select.innerHTML = '';
       if (STATE.workspaces.length === 0) {
-        const opt = document.createElement('option');
-        opt.value = '';
-        opt.textContent = '未检测到工作区';
-        select.appendChild(opt);
+        renderWorkspaceSelect();
         $('tree-list').innerHTML = '<div class="tree-empty">当前对话暂未关联本地工作区目录。</div>';
         return;
-      }
-
-      for (const ws of STATE.workspaces) {
-        const opt = document.createElement('option');
-        opt.value = ws.path;
-        opt.textContent = ws.isFallback ? `${ws.name} (默认)` : ws.name;
-        select.appendChild(opt);
       }
 
       const nextRoot = STATE.workspaces.some((w) => w.path === STATE.currentRoot)
         ? STATE.currentRoot
         : STATE.workspaces[0].path;
-      select.value = nextRoot;
       if (nextRoot !== STATE.currentRoot) {
         await switchWorkspace(nextRoot);
+      } else {
+        renderWorkspaceSelect();
       }
     } catch (err) {
       $('tree-list').innerHTML = `<div class="tree-empty">加载工作区失败：${esc(err.message)}</div>`;
@@ -255,21 +410,135 @@
     STATE.dirCache.clear();
     STATE.searchQuery = '';
     STATE.searchResults = null;
+    STATE.gitChangesMode = false;
+    STATE.gitChanges = [];
+    STATE.gitStatuses = {};
+    STATE.gitChangeCount = 0;
+    const matchedWs = STATE.workspaces.find((w) => w.path === rootPath);
+    STATE.isGitRepo = !!matchedWs?.isGitRepo;
+    STATE.gitBranch = matchedWs?.branch || '';
+    STATE.gitBranches = [];
+    STATE.lastTreeSig = '';
+    STATE.lastGitSig = '';
     $('search-input').value = '';
     $('workspace-path-label').textContent = rootPath;
     $('workspace-path-label').title = rootPath;
-    await refreshTree();
+    renderWorkspaceSelect();
+    updateGitBadge();
+    await refreshTree(true);
   }
 
-  async function fetchDir(dirPath) {
+  async function checkoutGitBranch(targetBranch) {
+    if (!STATE.currentRoot || !targetBranch || targetBranch === STATE.gitBranch || targetBranch.startsWith('HEAD@')) {
+      renderWorkspaceSelect();
+      return;
+    }
+
+    const dirtyTabs = STATE.tabs.filter((t) => t.editorDirty && t.root === STATE.currentRoot);
+    if (dirtyTabs.length > 0) {
+      const names = dirtyTabs.map((t) => t.file?.name || t.path).slice(0, 3).join('、');
+      let ok = true;
+      try {
+        ok = window.confirm(`${names} 有未保存的编辑内容，切换分支到 ${targetBranch} 可能产生冲突，是否继续？`);
+      } catch {
+        ok = true;
+      }
+      if (!ok) {
+        renderWorkspaceSelect();
+        return;
+      }
+    }
+
+    try {
+      const res = await apiPost('/api/git/checkout', {
+        root: STATE.currentRoot,
+        branch: targetBranch,
+      });
+      syncGitMetaFromResponse(res);
+      STATE.dirCache.clear();
+      STATE.lastTreeSig = '';
+      STATE.lastGitSig = '';
+      renderWorkspaceSelect();
+      await refreshTree(true);
+
+      // 切换分支后，静默刷新当前工作区未脏的已打开标签页及全量 Diff 标签页
+      for (const tab of [...STATE.tabs]) {
+        if (tab.root !== STATE.currentRoot || tab.editorDirty) continue;
+        if (tab.isAllDiff || tab.viewMode === 'diff') {
+          renderTabContent(tab);
+        } else {
+          openFile(tab.path, { forceReload: true });
+        }
+      }
+      renderPreviewHeader();
+      showToast(`已切换到分支 ${res.branch || targetBranch}`);
+    } catch (err) {
+      renderWorkspaceSelect();
+      showToast(`切换分支失败：${err.message}`);
+    }
+  }
+
+  async function toggleGitChangesMode() {
+    if (!STATE.currentRoot || !STATE.isGitRepo) return;
+    STATE.gitChangesMode = !STATE.gitChangesMode;
+
+    if (STATE.gitChangesMode) {
+      if (STATE.searchQuery || STATE.searchResults !== null) {
+        STATE.searchQuery = '';
+        STATE.searchResults = null;
+        $('search-input').value = '';
+      }
+      try {
+        const data = await apiGet('/api/git/status', { root: STATE.currentRoot, force: '1' });
+        syncGitMetaFromResponse(data);
+      } catch (err) {
+        showToast(`获取 Git 状态失败：${err.message}`);
+      }
+      updateGitBadge();
+      renderTree();
+
+      const activeTab = getActiveTab();
+      if (
+        activeTab &&
+        !activeTab.isAllDiff &&
+        activeTab.root === STATE.currentRoot &&
+        activeTab.file?.relPath &&
+        STATE.gitStatuses[activeTab.file.relPath]
+      ) {
+        if (activeTab.viewMode !== 'diff') {
+          activeTab.prevViewMode = activeTab.viewMode;
+          activeTab.viewMode = 'diff';
+          renderTabContent(activeTab);
+          renderPreviewHeader();
+        }
+        if (STATE.layout === 'tree-only') {
+          applyLayout(STATE.lastSplitLayout || 'split-h');
+        }
+      } else if (STATE.gitChanges.length > 0) {
+        const first = STATE.gitChanges[0];
+        await openFile(first.path, { initialViewMode: 'diff', gitItem: first });
+        if (STATE.layout === 'tree-only') {
+          applyLayout(STATE.lastSplitLayout || 'split-h');
+        }
+      }
+    } else {
+      updateGitBadge();
+      renderTree();
+    }
+  }
+
+  async function fetchDir(dirPath, force = false) {
     if (!STATE.currentRoot) return;
-    const data = await apiGet('/api/tree', {
+    const params = {
       root: STATE.currentRoot,
       dir: dirPath,
       showHidden: STATE.showHidden ? '1' : '0',
-    });
-    STATE.isGitRepo = !!data.isGitRepo;
-    $('git-badge').classList.toggle('hidden', !STATE.isGitRepo);
+    };
+    if (force) params.force = '1';
+    const data = await apiGet('/api/tree', params);
+    if (dirPath === STATE.currentRoot) {
+      syncGitMetaFromResponse(data);
+    }
     STATE.dirCache.set(dirPath, data.items || []);
   }
 
@@ -277,25 +546,144 @@
     if (!STATE.currentRoot) return;
     const dirsToLoad = [STATE.currentRoot, ...Array.from(STATE.expandedDirs)];
     const uniqueDirs = [...new Set(dirsToLoad)];
-    await Promise.all(uniqueDirs.map((d) => fetchDir(d).catch(() => {})));
+    await Promise.all(uniqueDirs.map((d, idx) => fetchDir(d, forceRender && idx === 0).catch(() => {})));
 
-    // 若磁盘上的已打开文件发生了外部变更且当前无未保存修改，则自动刷新预览
-    if (STATE.selectedFile && !STATE.editorDirty) {
-      const parentDir = STATE.selectedFile.path.slice(0, STATE.selectedFile.path.lastIndexOf('/')) || STATE.currentRoot;
+    // 若磁盘上的已打开文件发生了外部变更且当前无未保存修改，则自动静默刷新对应标签页
+    for (const tab of [...STATE.tabs]) {
+      if (tab.editorDirty || tab.isAllDiff || tab.root !== STATE.currentRoot) continue;
+      const parentDir = tab.path.slice(0, tab.path.lastIndexOf('/')) || STATE.currentRoot;
       const items = STATE.dirCache.get(parentDir);
-      const match = items?.find((it) => it.path === STATE.selectedFile.path);
-      if (match && match.mtime && Math.abs(match.mtime - (STATE.selectedFile.mtime || 0)) > 1) {
-        openFile(STATE.selectedFile.path, true);
+      const match = items?.find((it) => it.path === tab.path);
+      if (match && match.mtime && Math.abs(match.mtime - (tab.file?.mtime || 0)) > 1) {
+        openFile(tab.path, { forceReload: true });
       }
     }
 
+    const gitSig = STATE.gitChanges
+      .map((c) => `${c.relPath}|${c.gitStatus}|${c.mtime}|${c.additions}|${c.deletions}`)
+      .join(',');
     const sig = uniqueDirs
       .map((d) => `${d}:${(STATE.dirCache.get(d) || []).map((i) => `${i.name}|${i.size}|${i.mtime}|${i.gitStatus}`).join(',')}`)
       .join(';');
-    if (forceRender || sig !== STATE.lastTreeSig) {
-      STATE.lastTreeSig = sig;
-      renderTree();
+
+    if (STATE.gitChangesMode) {
+      if (forceRender || gitSig !== STATE.lastGitSig) {
+        STATE.lastGitSig = gitSig;
+        STATE.lastTreeSig = sig;
+        renderTree();
+      }
+      renderPreviewHeader();
+      return;
     }
+
+    if (forceRender || sig !== STATE.lastTreeSig || gitSig !== STATE.lastGitSig) {
+      STATE.lastTreeSig = sig;
+      STATE.lastGitSig = gitSig;
+      renderTree();
+      renderPreviewHeader();
+    }
+  }
+
+  function createGitChangeRow(item) {
+    const row = document.createElement('div');
+    const isSelected = STATE.selectedFile?.path === item.path;
+    const isOpen = STATE.tabs.some((t) => t.path === item.path);
+    const gitClass = item.gitStatus ? `git-${item.gitStatus}` : '';
+
+    row.className = `tree-row git-change-row ${isSelected ? 'selected' : ''} ${isOpen ? 'is-open' : ''} ${gitClass}`;
+    row.style.paddingLeft = '8px';
+    row.setAttribute('role', 'treeitem');
+    row.title = item.relPath;
+
+    const icon = document.createElement('span');
+    icon.className = 'tree-icon';
+    icon.textContent = fileIcon(item);
+    row.appendChild(icon);
+
+    const mainWrap = document.createElement('div');
+    mainWrap.className = 'git-change-main';
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'tree-name';
+    nameSpan.textContent = item.name;
+    mainWrap.appendChild(nameSpan);
+
+    const slashIdx = item.relPath.lastIndexOf('/');
+    if (slashIdx > 0) {
+      const subSpan = document.createElement('span');
+      subSpan.className = 'tree-subpath';
+      subSpan.textContent = item.relPath.slice(0, slashIdx);
+      mainWrap.appendChild(subSpan);
+    }
+    row.appendChild(mainWrap);
+
+    if ((item.additions > 0 || item.deletions > 0) && !item.isBinary) {
+      const statSpan = document.createElement('span');
+      statSpan.className = 'git-stat-mini';
+      if (item.additions > 0) {
+        const addEl = document.createElement('span');
+        addEl.className = 'git-stat-add';
+        addEl.textContent = `+${item.additions}`;
+        statSpan.appendChild(addEl);
+      }
+      if (item.deletions > 0) {
+        const delEl = document.createElement('span');
+        delEl.className = 'git-stat-del';
+        delEl.textContent = `-${item.deletions}`;
+        statSpan.appendChild(delEl);
+      }
+      row.appendChild(statSpan);
+    }
+
+    const timeSpan = document.createElement('span');
+    timeSpan.className = 'git-mtime';
+    timeSpan.textContent = formatRelativeMtime(item.mtime, item.gitStatus === 'D');
+    row.appendChild(timeSpan);
+
+    if (item.gitStatus) {
+      const tag = document.createElement('span');
+      tag.className = `git-tag git-tag-${item.gitStatus}`;
+      tag.textContent = item.gitStatus;
+      row.appendChild(tag);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'row-actions';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'row-mini-btn';
+    copyBtn.textContent = '@';
+    copyBtn.title = '复制 @相对路径（Cmd+V 粘贴到对话框）';
+    copyBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      copyRefPath(item.relPath);
+    });
+    actions.appendChild(copyBtn);
+
+    if (item.gitStatus !== 'D') {
+      const finderBtn = document.createElement('button');
+      finderBtn.type = 'button';
+      finderBtn.className = 'row-mini-btn';
+      finderBtn.textContent = '↗';
+      finderBtn.title = '在 Finder 中显示';
+      finderBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        runAction('reveal', item.path);
+      });
+      actions.appendChild(finderBtn);
+    }
+
+    row.appendChild(actions);
+
+    row.addEventListener('click', async () => {
+      STATE.currentDir = item.path.slice(0, item.path.lastIndexOf('/')) || STATE.currentRoot;
+      await openFile(item.path, { initialViewMode: 'diff', gitItem: item });
+      if (STATE.layout === 'tree-only') {
+        applyLayout(STATE.lastSplitLayout || 'split-h');
+      }
+    });
+    return row;
   }
 
   function renderTree() {
@@ -309,6 +697,39 @@
       }
       for (const item of STATE.searchResults) {
         container.appendChild(createTreeRow(item, 0, true));
+      }
+      return;
+    }
+
+    if (STATE.gitChangesMode) {
+      const bar = document.createElement('div');
+      bar.className = 'git-mode-bar';
+
+      const title = document.createElement('span');
+      title.className = 'git-mode-title';
+      title.textContent = `未提交变更 (${STATE.gitChanges.length}) · 按修改时间`;
+      bar.appendChild(title);
+
+      const allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      allBtn.className = 'sm-btn git-mode-all-btn';
+      allBtn.textContent = '全部 Diff';
+      allBtn.title = '在右侧标签页查看当前分支全部未提交 Diff';
+      allBtn.addEventListener('click', () => openAllGitDiffTab());
+      bar.appendChild(allBtn);
+
+      container.appendChild(bar);
+
+      if (STATE.gitChanges.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'tree-empty';
+        empty.textContent = '当前分支工作区干净，暂无未提交变更';
+        container.appendChild(empty);
+        return;
+      }
+
+      for (const item of STATE.gitChanges) {
+        container.appendChild(createGitChangeRow(item));
       }
       return;
     }
@@ -338,10 +759,11 @@
   function createTreeRow(item, depth, isSearch) {
     const row = document.createElement('div');
     const isSelected = STATE.selectedFile?.path === item.path;
+    const isOpen = !item.isDir && STATE.tabs.some((t) => t.path === item.path);
     const isDirActive = item.isDir && STATE.currentDir === item.path;
     const gitClass = item.gitStatus && item.gitStatus !== '•' ? `git-${item.gitStatus}` : '';
 
-    row.className = `tree-row ${isSelected ? 'selected' : ''} ${isDirActive ? 'dir-active' : ''} ${gitClass}`;
+    row.className = `tree-row ${isSelected ? 'selected' : ''} ${isOpen ? 'is-open' : ''} ${isDirActive ? 'dir-active' : ''} ${gitClass}`;
     row.style.paddingLeft = `${8 + depth * 14}px`;
     row.setAttribute('role', 'treeitem');
     row.title = item.relPath;
@@ -391,7 +813,7 @@
     copyBtn.type = 'button';
     copyBtn.className = 'row-mini-btn';
     copyBtn.textContent = '@';
-    copyBtn.title = '复制 @相对路径';
+    copyBtn.title = '复制 @相对路径（Cmd+V 粘贴到对话框）';
     copyBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       copyRefPath(item.relPath);
@@ -437,85 +859,370 @@
       return;
     }
 
-    // 打开文件前检查是否有未保存内容
-    if (STATE.editorDirty && STATE.selectedFile && STATE.selectedFile.path !== item.path) {
-      let ok = true;
-      try {
-        ok = window.confirm(`文件 ${STATE.selectedFile.name} 有未保存的更改，确定放弃修改并切换吗？`);
-      } catch {
-        ok = true;
-      }
-      if (!ok) return;
-    }
-
     STATE.currentDir = item.path.slice(0, item.path.lastIndexOf('/')) || STATE.currentRoot;
     await openFile(item.path);
     if (STATE.layout === 'tree-only') {
-      applyLayout(STATE.lastSplitLayout || 'split-v');
+      applyLayout(STATE.lastSplitLayout || 'split-h');
     }
   }
 
-  function closePreview() {
-    if (STATE.editorDirty && STATE.selectedFile) {
-      let ok = true;
-      try {
-        ok = window.confirm(`文件 ${STATE.selectedFile.name} 有未保存的更改，确定放弃修改并关闭预览吗？`);
-      } catch {
-        ok = true;
+  // ---------- 多标签页管理与阅读进度保持 ----------
+  function findTab(filePath) {
+    return STATE.tabs.find((t) => t.path === filePath) || null;
+  }
+
+  function getActiveTab() {
+    if (!STATE.activeTabPath) return null;
+    return findTab(STATE.activeTabPath);
+  }
+
+  function createEmptyScrollState() {
+    return {
+      panelTop: 0,
+      panelLeft: 0,
+      editorTop: 0,
+      editorLeft: 0,
+      editorSelStart: 0,
+      editorSelEnd: 0,
+      pdfTop: 0,
+      pdfLeft: 0,
+      imageTop: 0,
+      imageLeft: 0,
+      tableTop: 0,
+      tableLeft: 0,
+      officeTop: 0,
+      officeLeft: 0,
+      diffTop: 0,
+      diffLeft: 0,
+    };
+  }
+
+  function isElRenderable(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.offsetHeight > 0 || el.offsetWidth > 0) return true;
+    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    return !!(rect && (rect.height > 0 || rect.width > 0));
+  }
+
+  function captureTabScroll(tab) {
+    if (!tab || !tab.panelEl || !isElRenderable(tab.panelEl)) return;
+    const ss = tab.scrollState || (tab.scrollState = createEmptyScrollState());
+    ss.panelTop = tab.panelEl.scrollTop || 0;
+    ss.panelLeft = tab.panelEl.scrollLeft || 0;
+
+    const editor = tab.panelEl.querySelector('.code-editor');
+    if (editor && isElRenderable(editor)) {
+      ss.editorTop = editor.scrollTop || 0;
+      ss.editorLeft = editor.scrollLeft || 0;
+      ss.editorSelStart = editor.selectionStart || 0;
+      ss.editorSelEnd = editor.selectionEnd || 0;
+    }
+
+    const pdfVp = tab.panelEl.querySelector('.pdf-viewport');
+    if (pdfVp && isElRenderable(pdfVp)) {
+      ss.pdfTop = pdfVp.scrollTop || 0;
+      ss.pdfLeft = pdfVp.scrollLeft || 0;
+    }
+
+    const imgStage = tab.panelEl.querySelector('.image-stage');
+    if (imgStage && isElRenderable(imgStage)) {
+      ss.imageTop = imgStage.scrollTop || 0;
+      ss.imageLeft = imgStage.scrollLeft || 0;
+    }
+
+    const tblWrap = tab.panelEl.querySelector('.table-wrap');
+    if (tblWrap && isElRenderable(tblWrap)) {
+      ss.tableTop = tblWrap.scrollTop || 0;
+      ss.tableLeft = tblWrap.scrollLeft || 0;
+    }
+
+    const officeBox = tab.panelEl.querySelector('.office-scroll-box, .ppt-list');
+    if (officeBox && isElRenderable(officeBox)) {
+      ss.officeTop = officeBox.scrollTop || 0;
+      ss.officeLeft = officeBox.scrollLeft || 0;
+    }
+
+    const diffScroll = tab.panelEl.querySelector('.diff-scroll');
+    if (diffScroll && isElRenderable(diffScroll)) {
+      ss.diffTop = diffScroll.scrollTop || 0;
+      ss.diffLeft = diffScroll.scrollLeft || 0;
+    }
+  }
+
+  function applyTabScrollNow(tab) {
+    if (!tab || !tab.panelEl || !tab.scrollState) return;
+    const ss = tab.scrollState;
+    tab.panelEl.scrollTop = ss.panelTop || 0;
+    tab.panelEl.scrollLeft = ss.panelLeft || 0;
+
+    const editor = tab.panelEl.querySelector('.code-editor');
+    if (editor) {
+      editor.scrollTop = ss.editorTop || 0;
+      editor.scrollLeft = ss.editorLeft || 0;
+      const lineNums = tab.panelEl.querySelector('.line-numbers');
+      if (lineNums) lineNums.scrollTop = editor.scrollTop;
+      if (typeof editor.setSelectionRange === 'function') {
+        try {
+          editor.setSelectionRange(ss.editorSelStart || 0, ss.editorSelEnd || 0);
+        } catch {}
       }
-      if (!ok) return;
     }
 
-    STATE.pdfRenderToken++;
-    STATE.imageRenderToken++;
-    closeLightbox();
+    const pdfVp = tab.panelEl.querySelector('.pdf-viewport');
+    if (pdfVp) {
+      pdfVp.scrollTop = ss.pdfTop || 0;
+      pdfVp.scrollLeft = ss.pdfLeft || 0;
+    }
 
-    STATE.selectedFile = null;
-    STATE.editorDirty = false;
-    STATE.editorText = '';
-    STATE.imageZoom = 'fit';
-    STATE.imageFrame = 1;
-    STATE.pdfZoom = 'fit';
-    STATE.pdfPage = 1;
-    STATE.pdfTextMode = false;
+    const imgStage = tab.panelEl.querySelector('.image-stage');
+    if (imgStage) {
+      imgStage.scrollTop = ss.imageTop || 0;
+      imgStage.scrollLeft = ss.imageLeft || 0;
+    }
 
-    const body = $('preview-body');
-    if (body) body.innerHTML = '';
+    const tblWrap = tab.panelEl.querySelector('.table-wrap');
+    if (tblWrap) {
+      tblWrap.scrollTop = ss.tableTop || 0;
+      tblWrap.scrollLeft = ss.tableLeft || 0;
+    }
 
-    applyLayout('tree-only');
-    renderPreview();
-    renderTree();
+    const officeBox = tab.panelEl.querySelector('.office-scroll-box, .ppt-list');
+    if (officeBox) {
+      officeBox.scrollTop = ss.officeTop || 0;
+      officeBox.scrollLeft = ss.officeLeft || 0;
+    }
+
+    const diffScroll = tab.panelEl.querySelector('.diff-scroll');
+    if (diffScroll) {
+      diffScroll.scrollTop = ss.diffTop || 0;
+      diffScroll.scrollLeft = ss.diffLeft || 0;
+    }
   }
 
-  // ---------- 文件打开、预览与编辑 ----------
-  async function openFile(filePath, preserveMode = false) {
-    try {
-      const prevMode = STATE.viewMode;
-      const file = await apiGet('/api/file', { root: STATE.currentRoot, path: filePath });
-      STATE.selectedFile = file;
-      STATE.editorDirty = false;
-      STATE.editorText = typeof file.content === 'string' ? file.content : '';
-      if (!preserveMode) {
-        STATE.imageZoom = 'fit';
-        STATE.imageFrame = 1;
-        STATE.pdfZoom = 'fit';
-        STATE.pdfPage = 1;
-        STATE.pdfTextMode = false;
-        STATE.activeSheetIdx = 0;
-        STATE.viewMode = isRichPreviewable(file) || file.kind === 'image' ? 'preview' : 'edit';
-      } else {
-        STATE.viewMode = prevMode;
+  function restoreTabScroll(tab) {
+    if (!tab || !tab.panelEl || !tab.scrollState) return;
+    applyTabScrollNow(tab);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (tab.path === STATE.activeTabPath && tab.panelEl?.isConnected) {
+          applyTabScrollNow(tab);
+        }
+      });
+    }
+  }
+
+  function attachTabScrollTracker(tab) {
+    if (!tab || !tab.panelEl) return;
+    let rafId = 0;
+    tab.panelEl.addEventListener(
+      'scroll',
+      () => {
+        if (tab.path !== STATE.activeTabPath || STATE.layout === 'tree-only') return;
+        if (rafId || typeof requestAnimationFrame !== 'function') {
+          captureTabScroll(tab);
+          return;
+        }
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          if (tab.path === STATE.activeTabPath && STATE.layout !== 'tree-only') {
+            captureTabScroll(tab);
+          }
+        });
+      },
+      true
+    );
+  }
+
+  function disposeTabMedia(tab) {
+    if (!tab) return;
+    tab.pdfRenderToken++;
+    tab.imageRenderToken++;
+    tab.diffRenderToken++;
+    if (tab.pdfObserver) {
+      tab.pdfObserver.disconnect();
+      tab.pdfObserver = null;
+    }
+    if (tab.panelEl) {
+      for (const media of tab.panelEl.querySelectorAll('audio, video')) {
+        try {
+          media.pause();
+          media.removeAttribute('src');
+          media.load?.();
+        } catch {}
       }
-      renderTree();
-      renderPreview();
-    } catch (err) {
-      showToast(`打开失败：${err.message}`);
     }
   }
 
-  function renderPreview() {
-    const file = STATE.selectedFile;
-    if (!file) {
+  function createTabRecord(file, rootPath, opts = {}) {
+    const panelEl = document.createElement('div');
+    panelEl.className = 'tab-panel tab-inactive';
+    panelEl.dataset.path = file.path;
+    const defaultMode = isRichPreviewable(file) || file.kind === 'image' ? 'preview' : 'edit';
+    const initialViewMode = opts.initialViewMode || defaultMode;
+    const tab = {
+      path: file.path,
+      root: rootPath || STATE.currentRoot,
+      file,
+      panelEl,
+      editorDirty: false,
+      editorText: typeof file.content === 'string' ? file.content : '',
+      viewMode: initialViewMode,
+      prevViewMode: opts.prevViewMode || defaultMode,
+      isAllDiff: !!opts.isAllDiff,
+      isDeletedGitFile: !!opts.isDeletedGitFile,
+      diffRenderToken: 0,
+      imageZoom: 'fit',
+      imageFrame: 1,
+      imageRenderToken: 0,
+      pdfZoom: 'fit',
+      pdfPage: 1,
+      pdfTextMode: false,
+      pdfRenderToken: 0,
+      pdfObserver: null,
+      activeSheetIdx: 0,
+      needsScrollRestore: false,
+      scrollState: createEmptyScrollState(),
+    };
+    attachTabScrollTracker(tab);
+    return tab;
+  }
+
+  function hasFileGitChange(tab) {
+    if (!tab || tab.isAllDiff || !tab.file) return false;
+    if (tab.isDeletedGitFile) return true;
+    if (tab.root === STATE.currentRoot && tab.file.relPath && STATE.gitStatuses[tab.file.relPath]) {
+      return true;
+    }
+    return false;
+  }
+
+  function getTabParentHint(filePath) {
+    const idx = filePath.lastIndexOf('/');
+    if (idx <= 0) return '';
+    const parent = filePath.slice(0, idx);
+    const slash = parent.lastIndexOf('/');
+    return slash >= 0 ? parent.slice(slash + 1) : parent;
+  }
+
+  function renderTabBar() {
+    const wrap = $('tab-bar-wrap');
+    const bar = $('tab-bar');
+    const closeAllBtn = $('btn-close-all-tabs');
+    if (!wrap || !bar) return;
+
+    bar.innerHTML = '';
+    if (STATE.tabs.length === 0) {
+      wrap.classList.add('hidden');
+      closeAllBtn?.classList.add('hidden');
+      return;
+    }
+
+    wrap.classList.remove('hidden');
+    closeAllBtn?.classList.toggle('hidden', STATE.tabs.length < 2);
+
+    const nameCounts = new Map();
+    for (const tab of STATE.tabs) {
+      const name = tab.file?.name || tab.path.split('/').pop() || tab.path;
+      nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
+    }
+
+    let activeItemEl = null;
+    for (const tab of STATE.tabs) {
+      const file = tab.file;
+      const name = file?.name || tab.path.split('/').pop() || tab.path;
+      const isActive = tab.path === STATE.activeTabPath;
+
+      const itemEl = document.createElement('div');
+      itemEl.className = `tab-item ${isActive ? 'active' : ''}`;
+      itemEl.setAttribute('role', 'tab');
+      itemEl.setAttribute('aria-selected', String(isActive));
+      itemEl.dataset.path = tab.path;
+      itemEl.title = file?.path || tab.path;
+
+      const iconEl = document.createElement('span');
+      iconEl.className = 'tab-icon';
+      iconEl.textContent = tab.isAllDiff
+        ? '±'
+        : fileIcon({
+            isDir: false,
+            ext: file?.ext || '',
+          });
+      itemEl.appendChild(iconEl);
+
+      if (tab.editorDirty) {
+        const dotEl = document.createElement('span');
+        dotEl.className = 'tab-dirty-dot';
+        dotEl.title = '有未保存的修改';
+        itemEl.appendChild(dotEl);
+      }
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'tab-title';
+      titleEl.textContent = name;
+      itemEl.appendChild(titleEl);
+
+      if (!tab.isAllDiff && (nameCounts.get(name) || 0) > 1) {
+        const hint = getTabParentHint(tab.path);
+        if (hint) {
+          const subEl = document.createElement('span');
+          subEl.className = 'tab-sub';
+          subEl.textContent = hint;
+          itemEl.appendChild(subEl);
+        }
+      } else if (tab.isAllDiff && (nameCounts.get(name) || 0) > 1) {
+        const wsName = tab.root ? tab.root.split('/').pop() : '';
+        if (wsName) {
+          const subEl = document.createElement('span');
+          subEl.className = 'tab-sub';
+          subEl.textContent = wsName;
+          itemEl.appendChild(subEl);
+        }
+      }
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'tab-close';
+      closeBtn.title = '关闭标签页';
+      closeBtn.setAttribute('aria-label', `关闭 ${name}`);
+      closeBtn.textContent = '×';
+      closeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeTab(tab.path);
+      });
+      itemEl.appendChild(closeBtn);
+
+      itemEl.addEventListener('click', () => {
+        if (tab.path !== STATE.activeTabPath) {
+          activateTab(tab.path);
+        } else if (STATE.layout === 'tree-only') {
+          applyLayout(STATE.lastSplitLayout || 'split-h');
+        }
+      });
+
+      itemEl.addEventListener('mousedown', (e) => {
+        if (e.button === 1) e.preventDefault();
+      });
+      itemEl.addEventListener('auxclick', (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeTab(tab.path);
+        }
+      });
+
+      bar.appendChild(itemEl);
+      if (isActive) activeItemEl = itemEl;
+    }
+
+    if (activeItemEl && typeof activeItemEl.scrollIntoView === 'function') {
+      activeItemEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+
+  function renderPreviewHeader() {
+    const tab = getActiveTab();
+    const file = tab?.file || null;
+    if (!tab || !file) {
       $('preview-empty').classList.remove('hidden');
       $('preview-container').classList.add('hidden');
       return;
@@ -523,104 +1230,445 @@
     $('preview-empty').classList.add('hidden');
     $('preview-container').classList.remove('hidden');
 
-    $('preview-filename').textContent = file.relPath || file.name;
-    $('preview-filename').title = file.path;
-    $('preview-meta').textContent = formatSize(file.size);
-    $('preview-dirty-dot').classList.toggle('hidden', !STATE.editorDirty);
-
-    // 判断按钮显示
-    const canToggleMode =
-      isRichPreviewable(file) || (file.kind === 'image' && file.ext === '.svg' && typeof file.content === 'string');
-    const isEditableText =
-      (file.kind === 'text' && !file.truncated && (!canToggleMode || STATE.viewMode === 'edit')) ||
-      (file.kind === 'image' && file.ext === '.svg' && STATE.viewMode === 'edit');
-
+    const diffBtn = $('btn-diff-toggle');
     const modeBtn = $('btn-mode-toggle');
-    modeBtn.classList.toggle('hidden', !canToggleMode);
-    if (canToggleMode) {
-      modeBtn.textContent = STATE.viewMode === 'preview' ? '源码编辑' : '预览效果';
+    const saveBtn = $('btn-save');
+    const copyRefBtn = $('btn-copy-ref');
+    const openNativeBtn = $('btn-open-native');
+    const revealBtn = $('btn-reveal');
+    const openExtBtn = $('btn-open-ext');
+
+    if (tab.isAllDiff) {
+      const wsName = tab.root ? tab.root.split('/').pop() : '';
+      $('preview-filename').textContent = wsName ? `${wsName} · 未提交变更 Diff` : '未提交变更 Diff';
+      $('preview-filename').title = tab.root || '';
+      $('preview-meta').textContent = STATE.gitBranch ? `分支 ${STATE.gitBranch}` : '';
+      $('preview-dirty-dot').classList.add('hidden');
+      diffBtn?.classList.add('hidden');
+      modeBtn?.classList.add('hidden');
+      saveBtn?.classList.add('hidden');
+      copyRefBtn?.classList.add('hidden');
+      openNativeBtn?.classList.add('hidden');
+      revealBtn?.classList.add('hidden');
+      openExtBtn?.classList.add('hidden');
+      return;
     }
 
-    $('btn-save').classList.toggle('hidden', !isEditableText);
-    $('btn-open-native').classList.toggle('hidden', !window.sidecar?.ui?.toggleAuxPane);
+    copyRefBtn?.classList.remove('hidden');
+    revealBtn?.classList.toggle('hidden', !!tab.isDeletedGitFile);
+    openExtBtn?.classList.toggle('hidden', !!tab.isDeletedGitFile);
 
-    const body = $('preview-body');
-    body.innerHTML = '';
+    $('preview-filename').textContent = file.relPath || file.name;
+    $('preview-filename').title = file.path;
+    $('preview-meta').textContent = tab.isDeletedGitFile ? '已删除' : formatSize(file.size);
+    $('preview-dirty-dot').classList.toggle('hidden', !tab.editorDirty);
 
-    if (file.kind === 'text' || (file.ext === '.svg' && STATE.viewMode === 'edit')) {
-      if (isRichPreviewable(file) && STATE.viewMode === 'preview') {
+    const showDiffBtn = !tab.isDeletedGitFile && (hasFileGitChange(tab) || tab.viewMode === 'diff');
+    if (diffBtn) {
+      diffBtn.classList.toggle('hidden', !showDiffBtn);
+      diffBtn.classList.toggle('primary', tab.viewMode === 'diff');
+      diffBtn.textContent = tab.viewMode === 'diff' ? '返回文件' : 'Diff';
+      diffBtn.title = tab.viewMode === 'diff' ? '退出 Diff 并返回文件视图' : '查看该文件的 Git 未提交 Diff';
+    }
+
+    const canToggleMode =
+      !tab.isDeletedGitFile &&
+      (isRichPreviewable(file) || (file.kind === 'image' && file.ext === '.svg' && typeof file.content === 'string'));
+    const isEditableText =
+      !tab.isDeletedGitFile &&
+      tab.viewMode !== 'diff' &&
+      ((file.kind === 'text' && !file.truncated && (!canToggleMode || tab.viewMode === 'edit')) ||
+        (file.kind === 'image' && file.ext === '.svg' && tab.viewMode === 'edit'));
+
+    modeBtn.classList.toggle('hidden', !canToggleMode);
+    if (canToggleMode) {
+      modeBtn.textContent = tab.viewMode === 'preview' ? '源码编辑' : '预览效果';
+    }
+
+    saveBtn.classList.toggle('hidden', !isEditableText);
+    openNativeBtn.classList.toggle('hidden', !!tab.isDeletedGitFile || !window.sidecar?.ui?.toggleAuxPane);
+  }
+
+  function renderPreview() {
+    renderTabBar();
+    renderPreviewHeader();
+  }
+
+  function activateTab(filePath) {
+    const nextTab = findTab(filePath);
+    if (!nextTab) return false;
+
+    const prevTab = getActiveTab();
+    if (prevTab && prevTab !== nextTab) {
+      captureTabScroll(prevTab);
+      if (prevTab.panelEl) {
+        prevTab.panelEl.classList.remove('tab-active');
+        prevTab.panelEl.classList.add('tab-inactive');
+        prevTab.panelEl.inert = true;
+      }
+      if (LIGHTBOX_STATE.open) closeLightbox();
+    }
+
+    STATE.activeTabPath = nextTab.path;
+    STATE.selectedFile = nextTab.file;
+
+    if (nextTab.panelEl) {
+      nextTab.panelEl.classList.remove('tab-inactive');
+      nextTab.panelEl.classList.add('tab-active');
+      nextTab.panelEl.inert = false;
+    }
+
+    if (STATE.layout === 'tree-only') {
+      applyLayout(STATE.lastSplitLayout || 'split-h');
+    }
+
+    if (nextTab.needsScrollRestore) {
+      restoreTabScroll(nextTab);
+      nextTab.needsScrollRestore = false;
+    } else if (prevTab !== nextTab) {
+      restoreTabScroll(nextTab);
+    }
+
+    renderTabBar();
+    renderPreviewHeader();
+    renderTree();
+    return true;
+  }
+
+  function closeTab(filePath) {
+    const idx = STATE.tabs.findIndex((t) => t.path === filePath);
+    if (idx === -1) return false;
+    const tab = STATE.tabs[idx];
+
+    if (tab.editorDirty && tab.file) {
+      let ok = true;
+      try {
+        ok = window.confirm(`文件 ${tab.file.name} 有未保存的更改，确定放弃修改并关闭标签页吗？`);
+      } catch {
+        ok = true;
+      }
+      if (!ok) return false;
+    }
+
+    const wasActive = tab.path === STATE.activeTabPath;
+    if (wasActive) closeLightbox();
+
+    disposeTabMedia(tab);
+    tab.panelEl?.remove();
+    STATE.tabs.splice(idx, 1);
+
+    if (wasActive) {
+      if (STATE.tabs.length > 0) {
+        const nextIdx = Math.min(idx, STATE.tabs.length - 1);
+        const nextTab = STATE.tabs[nextIdx];
+        STATE.activeTabPath = nextTab.path;
+        STATE.selectedFile = nextTab.file;
+        if (nextTab.panelEl) {
+          nextTab.panelEl.classList.remove('tab-inactive');
+          nextTab.panelEl.classList.add('tab-active');
+          nextTab.panelEl.inert = false;
+        }
+        restoreTabScroll(nextTab);
+        nextTab.needsScrollRestore = false;
+      } else {
+        STATE.activeTabPath = null;
+        STATE.selectedFile = null;
+        if (STATE.layout === 'preview-only') {
+          applyLayout(STATE.lastSplitLayout || 'split-h');
+        }
+      }
+    }
+
+    renderTabBar();
+    renderPreviewHeader();
+    renderTree();
+    return true;
+  }
+
+  function closeAllTabs() {
+    if (STATE.tabs.length === 0) return true;
+    const dirtyTabs = STATE.tabs.filter((t) => t.editorDirty);
+    if (dirtyTabs.length > 0) {
+      const names = dirtyTabs.map((t) => t.file?.name || t.path).slice(0, 3).join('、');
+      const suffix = dirtyTabs.length > 3 ? ` 等 ${dirtyTabs.length} 个文件` : '';
+      let ok = true;
+      try {
+        ok = window.confirm(`${names}${suffix} 有未保存的更改，确定放弃修改并关闭全部标签页吗？`);
+      } catch {
+        ok = true;
+      }
+      if (!ok) return false;
+    }
+
+    closeLightbox();
+    for (const tab of STATE.tabs) {
+      disposeTabMedia(tab);
+      tab.panelEl?.remove();
+    }
+    STATE.tabs = [];
+    STATE.activeTabPath = null;
+    STATE.selectedFile = null;
+
+    if (STATE.layout === 'preview-only') {
+      applyLayout(STATE.lastSplitLayout || 'split-h');
+    }
+
+    renderTabBar();
+    renderPreviewHeader();
+    renderTree();
+    return true;
+  }
+
+  function closePreview() {
+    if (!STATE.activeTabPath) return;
+    closeTab(STATE.activeTabPath);
+  }
+
+  // ---------- 文件打开、预览、Diff 与编辑 ----------
+  async function openAllGitDiffTab(rootPath = STATE.currentRoot, forceRefresh = false) {
+    const targetRoot = rootPath || STATE.currentRoot;
+    if (!targetRoot) return null;
+    const virtualPath = getAllDiffPath(targetRoot);
+    const existing = findTab(virtualPath);
+    if (existing) {
+      activateTab(virtualPath);
+      if (forceRefresh) renderTabContent(existing);
+      if (STATE.layout === 'tree-only') {
+        applyLayout(STATE.lastSplitLayout || 'split-h');
+      }
+      return existing;
+    }
+
+    const virtualFile = {
+      name: '未提交 Diff',
+      path: virtualPath,
+      relPath: '未提交 Diff',
+      uri: '',
+      ext: '',
+      kind: 'diff',
+      size: 0,
+      mtime: Date.now(),
+    };
+    const tab = createTabRecord(virtualFile, targetRoot, {
+      initialViewMode: 'diff',
+      prevViewMode: 'diff',
+      isAllDiff: true,
+    });
+    STATE.tabs.push(tab);
+    $('preview-body').appendChild(tab.panelEl);
+    activateTab(tab.path);
+    renderTabContent(tab);
+    return tab;
+  }
+
+  async function openFile(filePath, options = {}) {
+    if (isAllDiffPath(filePath)) {
+      return openAllGitDiffTab(filePath.slice(GIT_ALL_DIFF_PREFIX.length), !!options?.forceReload);
+    }
+
+    const opts = typeof options === 'boolean' ? { forceReload: options } : options || {};
+    const forceReload = !!opts.forceReload;
+    const initialViewMode = opts.initialViewMode || null;
+    const gitItem = opts.gitItem || null;
+    const existing = findTab(filePath);
+
+    if (existing && !forceReload) {
+      if (initialViewMode === 'diff' && existing.viewMode !== 'diff') {
+        captureTabScroll(existing);
+        existing.prevViewMode = existing.viewMode;
+        existing.viewMode = 'diff';
+        activateTab(filePath);
+        renderTabContent(existing);
+        renderPreviewHeader();
+        return existing;
+      }
+      activateTab(filePath);
+      return existing;
+    }
+
+    if (STATE.openingPaths.has(filePath)) {
+      return STATE.openingPaths.get(filePath);
+    }
+
+    const reqRoot = existing?.root || STATE.currentRoot;
+    const task = (async () => {
+      try {
+        let file = null;
+        let isDeletedGitFile = false;
+
+        if (gitItem?.gitStatus === 'D') {
+          isDeletedGitFile = true;
+          file = {
+            name: gitItem.name || filePath.split('/').pop() || filePath,
+            path: filePath,
+            relPath: gitItem.relPath || filePath,
+            uri: gitItem.uri || '',
+            ext: gitItem.ext || '',
+            kind: 'deleted',
+            size: 0,
+            mtime: gitItem.mtime || 0,
+          };
+        } else {
+          try {
+            file = await apiGet('/api/file', { root: reqRoot, path: filePath });
+          } catch (err) {
+            const relFromRoot = reqRoot && filePath.startsWith(`${reqRoot}/`) ? filePath.slice(reqRoot.length + 1) : '';
+            const status = relFromRoot ? STATE.gitStatuses[relFromRoot] : '';
+            if (err.status === 404 && status === 'D') {
+              isDeletedGitFile = true;
+              file = {
+                name: filePath.split('/').pop() || filePath,
+                path: filePath,
+                relPath: relFromRoot || filePath,
+                uri: '',
+                ext: '',
+                kind: 'deleted',
+                size: 0,
+                mtime: 0,
+              };
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        if (existing) {
+          captureTabScroll(existing);
+          existing.file = file;
+          existing.isDeletedGitFile = isDeletedGitFile;
+          if (!existing.editorDirty) {
+            existing.editorText = typeof file.content === 'string' ? file.content : '';
+          }
+          if (initialViewMode === 'diff' && existing.viewMode !== 'diff') {
+            existing.prevViewMode = existing.viewMode;
+            existing.viewMode = 'diff';
+          }
+          if (existing.path === STATE.activeTabPath) {
+            STATE.selectedFile = file;
+          }
+          renderTabContent(existing);
+          restoreTabScroll(existing);
+          renderTabBar();
+          if (existing.path === STATE.activeTabPath) {
+            renderPreviewHeader();
+          }
+          renderTree();
+          return existing;
+        }
+
+        const defaultMode = isRichPreviewable(file) || file.kind === 'image' ? 'preview' : 'edit';
+        const tab = createTabRecord(file, reqRoot, {
+          initialViewMode: isDeletedGitFile ? 'diff' : (initialViewMode || defaultMode),
+          prevViewMode: defaultMode,
+          isDeletedGitFile,
+        });
+        STATE.tabs.push(tab);
+        $('preview-body').appendChild(tab.panelEl);
+        activateTab(tab.path);
+        renderTabContent(tab);
+        return tab;
+      } catch (err) {
+        showToast(`打开失败：${err.message}`);
+        return null;
+      } finally {
+        STATE.openingPaths.delete(filePath);
+      }
+    })();
+
+    STATE.openingPaths.set(filePath, task);
+    return task;
+  }
+
+  function renderTabContent(tab) {
+    if (!tab || !tab.panelEl) return;
+    const file = tab.file;
+    if (!file) return;
+
+    disposeTabMedia(tab);
+    const panel = tab.panelEl;
+    panel.innerHTML = '';
+
+    if (tab.isAllDiff || tab.viewMode === 'diff') {
+      renderGitDiffView(panel, tab);
+      return;
+    }
+
+    if (file.kind === 'text' || (file.ext === '.svg' && tab.viewMode === 'edit')) {
+      if (isRichPreviewable(file) && tab.viewMode === 'preview') {
         const ext = file.ext;
         if (ext === '.md' || ext === '.markdown') {
           const mdDiv = document.createElement('div');
           mdDiv.className = 'md-view';
-          renderMarkdownInto(mdDiv, STATE.editorText, file);
-          body.appendChild(mdDiv);
+          renderMarkdownInto(mdDiv, tab.editorText, file, tab.root);
+          panel.appendChild(mdDiv);
           return;
         }
         if (ext === '.html' || ext === '.htm') {
           const iframe = document.createElement('iframe');
           iframe.className = 'frame-preview';
           iframe.setAttribute('sandbox', 'allow-scripts');
-          iframe.srcdoc = STATE.editorText;
-          body.appendChild(iframe);
+          iframe.srcdoc = tab.editorText;
+          panel.appendChild(iframe);
           return;
         }
         if (ext === '.csv' || ext === '.tsv') {
           const wrap = document.createElement('div');
           wrap.className = 'table-wrap';
-          wrap.innerHTML = renderCsvTable(STATE.editorText, ext === '.tsv' ? '\t' : ',');
-          body.appendChild(wrap);
+          wrap.innerHTML = renderCsvTable(tab.editorText, ext === '.tsv' ? '\t' : ',');
+          panel.appendChild(wrap);
           return;
         }
       }
 
+      const shell = document.createElement('div');
+      shell.className = 'editor-shell';
       if (file.truncated) {
         const banner = document.createElement('div');
         banner.className = 'truncate-banner';
         banner.textContent = '文件较大，当前仅以只读方式展示前 200 KB 内容。';
-        body.appendChild(banner);
+        shell.appendChild(banner);
       }
-
-      renderCodeEditor(body, STATE.editorText, !!file.truncated);
+      renderCodeEditor(shell, tab, !!file.truncated);
+      panel.appendChild(shell);
       return;
     }
 
     if (file.kind === 'image') {
-      renderImagePreview(body, file);
+      renderImagePreview(panel, tab);
       return;
     }
 
     if (file.kind === 'pdf') {
-      renderPdfPreview(body, file);
+      renderPdfPreview(panel, tab);
       return;
     }
 
     if (file.kind === 'audio') {
-      const rawUrl = `/api/raw?root=${encodeURIComponent(STATE.currentRoot)}&path=${encodeURIComponent(file.path)}&t=${file.mtime}`;
+      const rawUrl = `/api/raw?root=${encodeURIComponent(tab.root)}&path=${encodeURIComponent(file.path)}&t=${file.mtime}`;
       const wrap = document.createElement('div');
       wrap.className = 'media-view';
       const audio = document.createElement('audio');
       audio.controls = true;
       audio.src = rawUrl;
       wrap.appendChild(audio);
-      body.appendChild(wrap);
+      panel.appendChild(wrap);
       return;
     }
 
     if (file.kind === 'video') {
-      const rawUrl = `/api/raw?root=${encodeURIComponent(STATE.currentRoot)}&path=${encodeURIComponent(file.path)}&t=${file.mtime}`;
+      const rawUrl = `/api/raw?root=${encodeURIComponent(tab.root)}&path=${encodeURIComponent(file.path)}&t=${file.mtime}`;
       const wrap = document.createElement('div');
       wrap.className = 'media-view';
       const video = document.createElement('video');
       video.controls = true;
       video.src = rawUrl;
       wrap.appendChild(video);
-      body.appendChild(wrap);
+      panel.appendChild(wrap);
       return;
     }
 
     if (file.kind === 'office' && file.office) {
-      renderOfficePreview(body, file.office);
+      renderOfficePreview(panel, tab);
       return;
     }
 
@@ -632,12 +1680,12 @@
     extBtn.type = 'button';
     extBtn.className = 'sm-btn primary';
     extBtn.textContent = '使用系统默认应用打开';
-    extBtn.addEventListener('click', () => runAction('openExternal', file.path));
+    extBtn.addEventListener('click', () => runAction('openExternal', file.path, '', tab.root));
     msgBox.appendChild(extBtn);
-    body.appendChild(msgBox);
+    panel.appendChild(msgBox);
   }
 
-  function renderCodeEditor(container, content, readOnly) {
+  function renderCodeEditor(container, tab, readOnly) {
     const wrap = document.createElement('div');
     wrap.className = 'editor-wrap';
 
@@ -648,7 +1696,7 @@
     textarea.className = 'code-editor';
     textarea.spellcheck = false;
     textarea.readOnly = readOnly;
-    textarea.value = content;
+    textarea.value = tab.editorText;
 
     const updateLineNumbers = () => {
       const count = textarea.value.split('\n').length;
@@ -663,10 +1711,13 @@
     });
 
     textarea.addEventListener('input', () => {
-      STATE.editorText = textarea.value;
-      if (!STATE.editorDirty) {
-        STATE.editorDirty = true;
-        $('preview-dirty-dot').classList.remove('hidden');
+      tab.editorText = textarea.value;
+      if (!tab.editorDirty) {
+        tab.editorDirty = true;
+        if (tab.path === STATE.activeTabPath) {
+          $('preview-dirty-dot').classList.remove('hidden');
+        }
+        renderTabBar();
       }
       updateLineNumbers();
     });
@@ -674,7 +1725,7 @@
     textarea.addEventListener('keydown', (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        saveCurrentFile();
+        saveTab(tab);
         return;
       }
       if (e.key === 'Tab' && !readOnly) {
@@ -692,21 +1743,24 @@
     container.appendChild(wrap);
   }
 
-  async function saveCurrentFile() {
-    const file = STATE.selectedFile;
-    if (!file) return;
+  async function saveTab(tab) {
+    if (!tab || !tab.file) return;
+    const file = tab.file;
     try {
       const res = await apiPost('/api/save', {
-        root: STATE.currentRoot,
+        root: tab.root || STATE.currentRoot,
         path: file.path,
-        content: STATE.editorText,
+        content: tab.editorText,
       });
-      STATE.editorDirty = false;
+      tab.editorDirty = false;
       file.size = res.size;
       file.mtime = res.mtime;
-      file.content = STATE.editorText;
-      $('preview-dirty-dot').classList.add('hidden');
-      $('preview-meta').textContent = formatSize(file.size);
+      file.content = tab.editorText;
+      if (tab.path === STATE.activeTabPath) {
+        $('preview-dirty-dot').classList.add('hidden');
+        $('preview-meta').textContent = formatSize(file.size);
+      }
+      renderTabBar();
       showToast('已保存');
       refreshTree();
     } catch (err) {
@@ -714,12 +1768,18 @@
     }
   }
 
+  async function saveCurrentFile() {
+    const tab = getActiveTab();
+    if (tab) await saveTab(tab);
+  }
+
   // ---------- 图片预览（含 TIFF 等非原生格式转码与多帧翻页） ----------
-  function getImagePreviewUrl(file, frame) {
+  function getImagePreviewUrl(file, frame, rootPath = STATE.currentRoot) {
+    const root = rootPath || STATE.currentRoot;
     if (file.needsTranscode) {
-      return `/api/image/render?root=${encodeURIComponent(STATE.currentRoot)}&path=${encodeURIComponent(file.path)}&frame=${frame}&maxDim=2400&t=${file.mtime}`;
+      return `/api/image/render?root=${encodeURIComponent(root)}&path=${encodeURIComponent(file.path)}&frame=${frame}&maxDim=2400&t=${file.mtime}`;
     }
-    return `/api/raw?root=${encodeURIComponent(STATE.currentRoot)}&path=${encodeURIComponent(file.path)}&t=${file.mtime}`;
+    return `/api/raw?root=${encodeURIComponent(root)}&path=${encodeURIComponent(file.path)}&t=${file.mtime}`;
   }
 
   function applyImageZoomStyle(imgEl, zoom) {
@@ -733,8 +1793,11 @@
     }
   }
 
-  function renderImagePreview(container, file) {
-    const token = ++STATE.imageRenderToken;
+  function renderImagePreview(container, tabOrFile) {
+    const tab = tabOrFile?.file ? tabOrFile : createTabRecord(tabOrFile, STATE.currentRoot);
+    const file = tab.file;
+    const reqRoot = tab.root || STATE.currentRoot;
+    const token = ++tab.imageRenderToken;
     const shell = document.createElement('div');
     shell.className = 'image-shell';
 
@@ -754,15 +1817,15 @@
     ]) {
       const zb = document.createElement('button');
       zb.type = 'button';
-      zb.className = `sm-btn ${String(STATE.imageZoom) === zDef.value ? 'primary' : ''}`;
+      zb.className = `sm-btn ${String(tab.imageZoom) === zDef.value ? 'primary' : ''}`;
       zb.textContent = zDef.label;
       zb.dataset.zoom = zDef.value;
       zb.addEventListener('click', () => {
-        STATE.imageZoom = zDef.value;
+        tab.imageZoom = zDef.value;
         for (const btn of zoomBtns) {
-          btn.classList.toggle('primary', btn.dataset.zoom === String(STATE.imageZoom));
+          btn.classList.toggle('primary', btn.dataset.zoom === String(tab.imageZoom));
         }
-        applyImageZoomStyle(stage.querySelector('img.preview-image-el'), STATE.imageZoom);
+        applyImageZoomStyle(stage.querySelector('img.preview-image-el'), tab.imageZoom);
       });
       zoomBtns.push(zb);
       zoomGroup.appendChild(zb);
@@ -786,7 +1849,7 @@
     frameInput.type = 'number';
     frameInput.className = 'pdf-page-input';
     frameInput.min = '1';
-    frameInput.value = String(STATE.imageFrame);
+    frameInput.value = String(tab.imageFrame);
     frameInput.setAttribute('aria-label', '当前帧号');
 
     const frameTotalSpan = document.createElement('span');
@@ -817,18 +1880,18 @@
     container.appendChild(shell);
 
     let totalFrames = 1;
-    let currentSrc = getImagePreviewUrl(file, STATE.imageFrame);
+    let currentSrc = getImagePreviewUrl(file, tab.imageFrame, reqRoot);
 
     const syncFrameControls = () => {
       if (totalFrames > 1) {
         frameGroup.classList.remove('hidden');
         frameInput.max = String(totalFrames);
         if (document.activeElement !== frameInput) {
-          frameInput.value = String(STATE.imageFrame);
+          frameInput.value = String(tab.imageFrame);
         }
         frameTotalSpan.textContent = `/ ${totalFrames} 页`;
-        prevFrameBtn.disabled = STATE.imageFrame <= 1;
-        nextFrameBtn.disabled = STATE.imageFrame >= totalFrames;
+        prevFrameBtn.disabled = tab.imageFrame <= 1;
+        nextFrameBtn.disabled = tab.imageFrame >= totalFrames;
       } else {
         frameGroup.classList.add('hidden');
       }
@@ -838,7 +1901,7 @@
       openLightbox({
         type: 'img',
         src: currentSrc,
-        title: totalFrames > 1 ? `${file.name} · 第 ${STATE.imageFrame}/${totalFrames} 页` : file.name,
+        title: totalFrames > 1 ? `${file.name} · 第 ${tab.imageFrame}/${totalFrames} 页` : file.name,
         lightCanvas: file.ext === '.svg',
       });
     };
@@ -846,24 +1909,24 @@
     lightboxBtn.addEventListener('click', openImageLightbox);
 
     const loadCurrentImage = () => {
-      if (token !== STATE.imageRenderToken || !shell.isConnected) return;
-      currentSrc = getImagePreviewUrl(file, STATE.imageFrame);
+      if (token !== tab.imageRenderToken || !shell.isConnected) return;
+      currentSrc = getImagePreviewUrl(file, tab.imageFrame, reqRoot);
       stage.innerHTML = '';
 
       if (file.needsTranscode) {
         const loading = document.createElement('div');
         loading.className = 'image-loading-state';
-        loading.textContent = totalFrames > 1 ? `正在解码第 ${STATE.imageFrame} 页图像…` : '正在解码并转换图像格式…';
+        loading.textContent = totalFrames > 1 ? `正在解码第 ${tab.imageFrame} 页图像…` : '正在解码并转换图像格式…';
         stage.appendChild(loading);
       }
 
       const img = document.createElement('img');
       img.className = 'preview-image-el';
       img.alt = file.name;
-      applyImageZoomStyle(img, STATE.imageZoom);
+      applyImageZoomStyle(img, tab.imageZoom);
 
       img.addEventListener('load', () => {
-        if (token !== STATE.imageRenderToken || !shell.isConnected) return;
+        if (token !== tab.imageRenderToken || !shell.isConnected) return;
         stage.innerHTML = '';
         stage.appendChild(img);
         if (!file.needsTranscode && img.naturalWidth > 0) {
@@ -873,7 +1936,7 @@
       });
 
       img.addEventListener('error', () => {
-        if (token !== STATE.imageRenderToken || !shell.isConnected) return;
+        if (token !== tab.imageRenderToken || !shell.isConnected) return;
         stage.innerHTML = '';
         const box = document.createElement('div');
         box.className = 'binary-box';
@@ -897,7 +1960,7 @@
         extBtn.type = 'button';
         extBtn.className = 'sm-btn primary';
         extBtn.textContent = '使用系统默认应用打开';
-        extBtn.addEventListener('click', () => runAction('openExternal', file.path));
+        extBtn.addEventListener('click', () => runAction('openExternal', file.path, '', reqRoot));
         actions.appendChild(extBtn);
 
         box.appendChild(actions);
@@ -910,14 +1973,14 @@
 
     const goToFrame = (nextFrame) => {
       const clamped = Math.max(1, Math.min(totalFrames, Number(nextFrame) || 1));
-      if (clamped === STATE.imageFrame && stage.querySelector('img.preview-image-el')) return;
-      STATE.imageFrame = clamped;
+      if (clamped === tab.imageFrame && stage.querySelector('img.preview-image-el')) return;
+      tab.imageFrame = clamped;
       syncFrameControls();
       loadCurrentImage();
     };
 
-    prevFrameBtn.addEventListener('click', () => goToFrame(STATE.imageFrame - 1));
-    nextFrameBtn.addEventListener('click', () => goToFrame(STATE.imageFrame + 1));
+    prevFrameBtn.addEventListener('click', () => goToFrame(tab.imageFrame - 1));
+    nextFrameBtn.addEventListener('click', () => goToFrame(tab.imageFrame + 1));
     frameInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -928,9 +1991,9 @@
     frameInput.addEventListener('change', () => goToFrame(frameInput.value));
 
     const applyImageInfo = (info) => {
-      if (!info || token !== STATE.imageRenderToken || !shell.isConnected) return;
+      if (!info || token !== tab.imageRenderToken || !shell.isConnected) return;
       totalFrames = Math.max(1, Number(info.frameCount || 1));
-      STATE.imageFrame = Math.max(1, Math.min(totalFrames, STATE.imageFrame || 1));
+      tab.imageFrame = Math.max(1, Math.min(totalFrames, tab.imageFrame || 1));
       syncFrameControls();
 
       const parts = [];
@@ -951,7 +2014,7 @@
         applyImageInfo(file.__imageInfo);
       } else {
         apiGet('/api/image/info', {
-          root: STATE.currentRoot,
+          root: reqRoot,
           path: file.path,
           t: file.mtime,
         })
@@ -967,7 +2030,7 @@
   }
 
   // ---------- PDF 分页高清阅读器 ----------
-  function renderPdfErrorBox(shell, file, message) {
+  function renderPdfErrorBox(shell, file, message, rootPath = STATE.currentRoot) {
     shell.innerHTML = '';
     const box = document.createElement('div');
     box.className = 'binary-box';
@@ -982,7 +2045,7 @@
     extBtn.type = 'button';
     extBtn.className = 'sm-btn primary';
     extBtn.textContent = '使用系统默认应用打开';
-    extBtn.addEventListener('click', () => runAction('openExternal', file.path));
+    extBtn.addEventListener('click', () => runAction('openExternal', file.path, '', rootPath));
     actions.appendChild(extBtn);
 
     if (file.uri && window.sidecar?.ui?.toggleAuxPane) {
@@ -1008,8 +2071,11 @@
     return 260;
   }
 
-  async function renderPdfPreview(container, file) {
-    const token = ++STATE.pdfRenderToken;
+  async function renderPdfPreview(container, tabOrFile) {
+    const tab = tabOrFile?.file ? tabOrFile : createTabRecord(tabOrFile, STATE.currentRoot);
+    const file = tab.file;
+    const reqRoot = tab.root || STATE.currentRoot;
+    const token = ++tab.pdfRenderToken;
     const shell = document.createElement('div');
     shell.className = 'pdf-shell';
 
@@ -1023,30 +2089,30 @@
     if (!info) {
       try {
         info = await apiGet('/api/pdf/info', {
-          root: STATE.currentRoot,
+          root: reqRoot,
           path: file.path,
           t: file.mtime,
         });
         file.__pdfInfo = info;
       } catch (err) {
-        if (token !== STATE.pdfRenderToken || !shell.isConnected) return;
+        if (token !== tab.pdfRenderToken || !shell.isConnected) return;
         const msg =
           err.status === 404
             ? 'PDF 渲染后端尚未重载，请在插件管理页关闭再开启一次 Better Sidebar 即可生效。'
             : err.message || '读取 PDF 失败';
-        renderPdfErrorBox(shell, file, msg);
+        renderPdfErrorBox(shell, file, msg, reqRoot);
         return;
       }
     }
 
-    if (token !== STATE.pdfRenderToken || !shell.isConnected) return;
+    if (token !== tab.pdfRenderToken || !shell.isConnected) return;
     const total = Number(info.pageCount || info.pages?.length || 0);
     if (total <= 0) {
-      renderPdfErrorBox(shell, file, '该 PDF 不包含可渲染的页面。');
+      renderPdfErrorBox(shell, file, '该 PDF 不包含可渲染的页面。', reqRoot);
       return;
     }
 
-    STATE.pdfPage = Math.max(1, Math.min(total, STATE.pdfPage || 1));
+    tab.pdfPage = Math.max(1, Math.min(total, tab.pdfPage || 1));
     shell.innerHTML = '';
 
     // 顶部固定工具栏
@@ -1066,7 +2132,7 @@
     pageInput.className = 'pdf-page-input';
     pageInput.min = '1';
     pageInput.max = String(total);
-    pageInput.value = String(STATE.pdfPage);
+    pageInput.value = String(tab.pdfPage);
     pageInput.setAttribute('aria-label', '当前页码');
 
     const totalSpan = document.createElement('span');
@@ -1103,21 +2169,15 @@
       opt.textContent = optDef.label;
       zoomSelect.appendChild(opt);
     }
-    zoomSelect.value = String(STATE.pdfZoom);
-    zoomSelect.disabled = STATE.pdfTextMode;
-
-    const copyTextBtn = document.createElement('button');
-    copyTextBtn.type = 'button';
-    copyTextBtn.className = 'sm-btn';
-    copyTextBtn.textContent = '复制本页';
+    zoomSelect.value = String(tab.pdfZoom);
+    zoomSelect.disabled = tab.pdfTextMode;
 
     const textModeBtn = document.createElement('button');
     textModeBtn.type = 'button';
-    textModeBtn.className = `sm-btn ${STATE.pdfTextMode ? 'primary' : ''}`;
-    textModeBtn.textContent = STATE.pdfTextMode ? '页面视图' : '文本视图';
+    textModeBtn.className = `sm-btn ${tab.pdfTextMode ? 'primary' : ''}`;
+    textModeBtn.textContent = tab.pdfTextMode ? '页面视图' : '文本视图';
 
     toolGroup.appendChild(zoomSelect);
-    toolGroup.appendChild(copyTextBtn);
     toolGroup.appendChild(textModeBtn);
     toolbar.appendChild(toolGroup);
     shell.appendChild(toolbar);
@@ -1127,10 +2187,10 @@
     viewport.className = 'pdf-viewport';
 
     const pagesWrap = document.createElement('div');
-    pagesWrap.className = `pdf-pages ${STATE.pdfTextMode ? 'hidden' : ''}`;
+    pagesWrap.className = `pdf-pages ${tab.pdfTextMode ? 'hidden' : ''}`;
 
     const textPanel = document.createElement('div');
-    textPanel.className = `pdf-text-panel ${STATE.pdfTextMode ? '' : 'hidden'}`;
+    textPanel.className = `pdf-text-panel ${tab.pdfTextMode ? '' : 'hidden'}`;
 
     viewport.appendChild(pagesWrap);
     viewport.appendChild(textPanel);
@@ -1141,17 +2201,17 @@
     let io = null;
 
     const syncPageControls = () => {
-      prevBtn.disabled = STATE.pdfPage <= 1;
-      nextBtn.disabled = STATE.pdfPage >= total;
+      prevBtn.disabled = tab.pdfPage <= 1;
+      nextBtn.disabled = tab.pdfPage >= total;
       if (document.activeElement !== pageInput) {
-        pageInput.value = String(STATE.pdfPage);
+        pageInput.value = String(tab.pdfPage);
       }
     };
 
     const fetchPageText = async (pageNum) => {
       if (textCache.has(pageNum)) return textCache.get(pageNum);
       const data = await apiGet('/api/pdf/text', {
-        root: STATE.currentRoot,
+        root: reqRoot,
         path: file.path,
         page: String(pageNum),
         t: file.mtime,
@@ -1165,7 +2225,7 @@
       textPanel.innerHTML = `<div class="pdf-text-meta">第 ${pageNum} / ${total} 页文本提取</div><div class="pdf-loading-state">正在提取第 ${pageNum} 页文字…</div>`;
       try {
         const txt = await fetchPageText(pageNum);
-        if (token !== STATE.pdfRenderToken || !shell.isConnected || STATE.pdfPage !== pageNum) return;
+        if (token !== tab.pdfRenderToken || !shell.isConnected || tab.pdfPage !== pageNum) return;
         textPanel.innerHTML = '';
         const meta = document.createElement('div');
         meta.className = 'pdf-text-meta';
@@ -1176,14 +2236,14 @@
         textPanel.appendChild(meta);
         textPanel.appendChild(pre);
       } catch (err) {
-        if (token !== STATE.pdfRenderToken || !shell.isConnected) return;
+        if (token !== tab.pdfRenderToken || !shell.isConnected) return;
         textPanel.innerHTML = `<div class="binary-box"><p>${esc(err.message || '提取文本失败')}</p></div>`;
       }
     };
 
     const loadPageImage = (card, pageNum) => {
-      if (token !== STATE.pdfRenderToken || !shell.isConnected) return;
-      const dpi = getPdfRenderDpi(STATE.pdfZoom);
+      if (token !== tab.pdfRenderToken || !shell.isConnected) return;
+      const dpi = getPdfRenderDpi(tab.pdfZoom);
       const loadKey = `${dpi}|${file.mtime}`;
       if (card.dataset.loadedKey === loadKey) return;
       card.dataset.loadedKey = loadKey;
@@ -1191,19 +2251,19 @@
       const canvas = card.querySelector('.pdf-page-canvas');
       canvas.innerHTML = `<div class="pdf-page-loading">第 ${pageNum} 页加载中…</div>`;
 
-      const pageUrl = `/api/pdf/page?root=${encodeURIComponent(STATE.currentRoot)}&path=${encodeURIComponent(file.path)}&page=${pageNum}&dpi=${dpi}&t=${file.mtime}`;
+      const pageUrl = `/api/pdf/page?root=${encodeURIComponent(reqRoot)}&path=${encodeURIComponent(file.path)}&page=${pageNum}&dpi=${dpi}&t=${file.mtime}`;
       const img = document.createElement('img');
       img.className = 'pdf-page-img';
       img.alt = `${file.name} 第 ${pageNum} 页`;
 
       img.addEventListener('load', () => {
-        if (token !== STATE.pdfRenderToken || !shell.isConnected) return;
+        if (token !== tab.pdfRenderToken || !shell.isConnected) return;
         canvas.innerHTML = '';
         canvas.appendChild(img);
       });
 
       img.addEventListener('error', () => {
-        if (token !== STATE.pdfRenderToken || !shell.isConnected) return;
+        if (token !== tab.pdfRenderToken || !shell.isConnected) return;
         card.dataset.loadedKey = '';
         canvas.innerHTML = '';
         const errWrap = document.createElement('div');
@@ -1237,6 +2297,10 @@
         io.disconnect();
         io = null;
       }
+      if (tab.pdfObserver) {
+        tab.pdfObserver.disconnect();
+        tab.pdfObserver = null;
+      }
       pagesWrap.innerHTML = '';
       pageCards.length = 0;
 
@@ -1251,11 +2315,11 @@
 
         const ptW = Number(pm.width) > 0 ? Number(pm.width) : 595;
         const ptH = Number(pm.height) > 0 ? Number(pm.height) : 842;
-        if (STATE.pdfZoom === 'fit') {
+        if (tab.pdfZoom === 'fit') {
           card.style.width = '100%';
           card.style.maxWidth = '920px';
         } else {
-          const pxW = Math.max(240, Math.round(ptW * (Number(STATE.pdfZoom) / 100) * 1.333));
+          const pxW = Math.max(240, Math.round(ptW * (Number(tab.pdfZoom) / 100) * 1.333));
           card.style.width = `${pxW}px`;
           card.style.maxWidth = 'none';
         }
@@ -1276,7 +2340,7 @@
       }
 
       // 优先立即加载当前页及邻近页，确保首屏与切换缩放即刻显示
-      const immediatePages = new Set([1, Math.min(2, total), STATE.pdfPage]);
+      const immediatePages = new Set([1, Math.min(2, total), tab.pdfPage]);
       for (const pNum of immediatePages) {
         const c = pageCards[pNum - 1];
         if (c) loadPageImage(c, pNum);
@@ -1285,7 +2349,7 @@
       if (typeof IntersectionObserver !== 'undefined') {
         io = new IntersectionObserver(
           (entries) => {
-            if (token !== STATE.pdfRenderToken || !shell.isConnected) {
+            if (token !== tab.pdfRenderToken || !shell.isConnected) {
               io?.disconnect();
               return;
             }
@@ -1298,6 +2362,7 @@
           },
           { root: viewport, rootMargin: '600px 0px', threshold: 0.01 }
         );
+        tab.pdfObserver = io;
         for (const card of pageCards) {
           io.observe(card);
         }
@@ -1308,9 +2373,9 @@
 
     const goToPage = (targetPage, smooth = true) => {
       const clamped = Math.max(1, Math.min(total, Number(targetPage) || 1));
-      STATE.pdfPage = clamped;
+      tab.pdfPage = clamped;
       syncPageControls();
-      if (STATE.pdfTextMode) {
+      if (tab.pdfTextMode) {
         renderTextPanel(clamped);
         return;
       }
@@ -1324,14 +2389,18 @@
     // 滚动同步当前页码
     let scrollRaf = 0;
     viewport.addEventListener('scroll', () => {
-      if (STATE.pdfTextMode || token !== STATE.pdfRenderToken || !shell.isConnected) return;
+      if (tab.pdfTextMode || token !== tab.pdfRenderToken || !shell.isConnected) return;
+      if (isElRenderable(viewport) && tab.scrollState) {
+        tab.scrollState.pdfTop = viewport.scrollTop || 0;
+        tab.scrollState.pdfLeft = viewport.scrollLeft || 0;
+      }
       if (scrollRaf) return;
       scrollRaf = requestAnimationFrame(() => {
         scrollRaf = 0;
-        if (STATE.pdfTextMode || pageCards.length === 0) return;
+        if (tab.pdfTextMode || pageCards.length === 0) return;
         const vpRect = viewport.getBoundingClientRect();
         const anchorY = vpRect.top + vpRect.height * 0.3;
-        let bestPage = STATE.pdfPage;
+        let bestPage = tab.pdfPage;
         let bestDist = Infinity;
         for (const card of pageCards) {
           const r = card.getBoundingClientRect();
@@ -1342,15 +2411,15 @@
             bestPage = Number(card.dataset.page || bestPage);
           }
         }
-        if (bestPage !== STATE.pdfPage) {
-          STATE.pdfPage = bestPage;
+        if (bestPage !== tab.pdfPage) {
+          tab.pdfPage = bestPage;
           syncPageControls();
         }
       });
     });
 
-    prevBtn.addEventListener('click', () => goToPage(STATE.pdfPage - 1));
-    nextBtn.addEventListener('click', () => goToPage(STATE.pdfPage + 1));
+    prevBtn.addEventListener('click', () => goToPage(tab.pdfPage - 1));
+    nextBtn.addEventListener('click', () => goToPage(tab.pdfPage + 1));
     pageInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -1361,43 +2430,28 @@
     pageInput.addEventListener('change', () => goToPage(pageInput.value));
 
     zoomSelect.addEventListener('change', () => {
-      STATE.pdfZoom = zoomSelect.value;
-      const keepPage = STATE.pdfPage;
+      tab.pdfZoom = zoomSelect.value;
+      const keepPage = tab.pdfPage;
       buildPageCards();
-      if (!STATE.pdfTextMode) {
+      if (!tab.pdfTextMode) {
         const card = pageCards[keepPage - 1];
         if (card) card.scrollIntoView({ behavior: 'auto', block: 'start' });
       }
     });
 
-    copyTextBtn.addEventListener('click', async () => {
-      const targetPage = STATE.pdfPage;
-      try {
-        const txt = await fetchPageText(targetPage);
-        if (!txt.trim()) {
-          showToast('该页无可提取文字（可能是扫描件）');
-          return;
-        }
-        await navigator.clipboard.writeText(txt);
-        showToast(`已复制第 ${targetPage} 页文字`);
-      } catch (err) {
-        showToast(`复制失败：${err.message}`);
-      }
-    });
-
     textModeBtn.addEventListener('click', () => {
-      STATE.pdfTextMode = !STATE.pdfTextMode;
-      textModeBtn.classList.toggle('primary', STATE.pdfTextMode);
-      textModeBtn.textContent = STATE.pdfTextMode ? '页面视图' : '文本视图';
-      zoomSelect.disabled = STATE.pdfTextMode;
-      pagesWrap.classList.toggle('hidden', STATE.pdfTextMode);
-      textPanel.classList.toggle('hidden', !STATE.pdfTextMode);
-      if (STATE.pdfTextMode) {
-        renderTextPanel(STATE.pdfPage);
+      tab.pdfTextMode = !tab.pdfTextMode;
+      textModeBtn.classList.toggle('primary', tab.pdfTextMode);
+      textModeBtn.textContent = tab.pdfTextMode ? '页面视图' : '文本视图';
+      zoomSelect.disabled = tab.pdfTextMode;
+      pagesWrap.classList.toggle('hidden', tab.pdfTextMode);
+      textPanel.classList.toggle('hidden', !tab.pdfTextMode);
+      if (tab.pdfTextMode) {
+        renderTextPanel(tab.pdfPage);
       } else {
-        const card = pageCards[STATE.pdfPage - 1];
+        const card = pageCards[tab.pdfPage - 1];
         if (card) {
-          loadPageImage(card, STATE.pdfPage);
+          loadPageImage(card, tab.pdfPage);
           card.scrollIntoView({ behavior: 'auto', block: 'start' });
         }
       }
@@ -1405,13 +2459,17 @@
 
     syncPageControls();
     buildPageCards();
-    if (STATE.pdfTextMode) {
-      renderTextPanel(STATE.pdfPage);
+    if (tab.pdfTextMode) {
+      renderTextPanel(tab.pdfPage);
+    } else if (tab.scrollState?.pdfTop > 0) {
+      viewport.scrollTop = tab.scrollState.pdfTop;
+      viewport.scrollLeft = tab.scrollState.pdfLeft || 0;
     }
   }
 
   // ---------- Office 结构化预览 ----------
-  function renderOfficePreview(container, office) {
+  function renderOfficePreview(container, tab) {
+    const office = tab?.file?.office || tab;
     const shell = document.createElement('div');
     shell.className = 'office-shell';
 
@@ -1450,6 +2508,7 @@
         mdView.innerHTML = '<p style="color:var(--muted-fg)">文档中暂无可提取的文字或表格内容。</p>';
       }
       const scrollBox = document.createElement('div');
+      scrollBox.className = 'office-scroll-box';
       scrollBox.style.overflow = 'auto';
       scrollBox.style.flex = '1';
       scrollBox.appendChild(mdView);
@@ -1465,24 +2524,28 @@
         container.appendChild(shell);
         return;
       }
-      if (STATE.activeSheetIdx >= sheets.length) STATE.activeSheetIdx = 0;
+      if (tab.activeSheetIdx >= sheets.length) tab.activeSheetIdx = 0;
 
       const tabs = document.createElement('div');
       tabs.className = 'sheet-tabs';
       sheets.forEach((sh, idx) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `sheet-tab ${idx === STATE.activeSheetIdx ? 'active' : ''}`;
+        btn.className = `sheet-tab ${idx === tab.activeSheetIdx ? 'active' : ''}`;
         btn.textContent = sh.name;
         btn.addEventListener('click', () => {
-          STATE.activeSheetIdx = idx;
-          renderPreview();
+          tab.activeSheetIdx = idx;
+          if (tab.scrollState) {
+            tab.scrollState.tableTop = 0;
+            tab.scrollState.tableLeft = 0;
+          }
+          renderTabContent(tab);
         });
         tabs.appendChild(btn);
       });
       shell.appendChild(tabs);
 
-      const cur = sheets[STATE.activeSheetIdx];
+      const cur = sheets[tab.activeSheetIdx];
       const note = document.createElement('div');
       note.className = 'office-note-bar';
       note.textContent = `工作表「${cur.name}」：共 ${cur.maxRow} 行 × ${cur.maxCol} 列${cur.truncated ? '（仅展示前 150 行）' : ''}`;
@@ -2705,7 +3768,7 @@
     return card;
   }
 
-  function hydrateMarkdownView(mdDiv, ctx, file) {
+  function hydrateMarkdownView(mdDiv, ctx, file, workspaceRoot = STATE.currentRoot) {
     const walker = document.createTreeWalker(mdDiv, NodeFilter.SHOW_TEXT);
     const textNodes = [];
     let curNode;
@@ -2780,7 +3843,7 @@
     // 处理所有 <img>（涵盖 ![]() 与原生 <img>）
     for (const img of [...mdDiv.querySelectorAll('img')]) {
       const rawSrc = img.getAttribute('src') || '';
-      const resolved = resolveLocalAssetPath(rawSrc, file, STATE.currentRoot);
+      const resolved = resolveLocalAssetPath(rawSrc, file, workspaceRoot);
       if (resolved.kind === 'blocked' || resolved.kind === 'invalid') {
         const errBox = document.createElement('span');
         errBox.className = 'md-img-error';
@@ -2850,7 +3913,7 @@
       copyBtn.textContent = '复制';
       copyBtn.addEventListener('click', async () => {
         try {
-          await navigator.clipboard.writeText(codeEl.textContent || '');
+          await copyTextReliable(codeEl.textContent || '');
           copyBtn.textContent = '已复制';
           setTimeout(() => {
             copyBtn.textContent = '复制';
@@ -2890,7 +3953,7 @@
       }
       if (/^(mailto|tel):/i.test(rawHref)) continue;
 
-      const resolved = resolveLocalAssetPath(rawHref, file, STATE.currentRoot);
+      const resolved = resolveLocalAssetPath(rawHref, file, workspaceRoot);
       if (resolved.kind === 'local' && resolved.filePath) {
         a.title = resolved.filePath;
         a.addEventListener('click', (e) => {
@@ -2904,7 +3967,7 @@
   /**
    * 将 Markdown 文本渲染并水合到指定容器内（支持 GFM、LaTeX 公式及多种 SVG 图形）。
    */
-  function renderMarkdownInto(container, md, file) {
+  function renderMarkdownInto(container, md, file, workspaceRoot = STATE.currentRoot) {
     const { markdown: processedMd, ctx } = preprocessMarkdown(md);
     let rawHtml = '';
     if (typeof window !== 'undefined' && window.marked?.parse) {
@@ -2914,7 +3977,7 @@
     }
     const sanitizedHtml = sanitizeHtmlString(rawHtml);
     container.innerHTML = sanitizedHtml;
-    hydrateMarkdownView(container, ctx, file);
+    hydrateMarkdownView(container, ctx, file, workspaceRoot);
     return ctx;
   }
 
@@ -3049,21 +4112,471 @@
     return html;
   }
 
-  // ---------- 交互动作 ----------
-  async function copyRefPath(relPath) {
-    const text = `@${relPath}`;
+  // ---------- Git Unified Diff 解析与红绿行视图 ----------
+  function parseUnifiedDiff(diffText) {
+    const raw = String(diffText || '').replace(/\r\n?/g, '\n');
+    if (!raw.trim()) return [];
+
+    const lines = raw.split('\n');
+    const files = [];
+    let curFile = null;
+    let curHunk = null;
+    let oldLine = 0;
+    let newLine = 0;
+
+    const ensureFile = (fallbackPath = '') => {
+      if (!curFile) {
+        curFile = {
+          oldPath: fallbackPath,
+          newPath: fallbackPath,
+          displayPath: fallbackPath || '未命名文件',
+          status: 'M',
+          additions: 0,
+          deletions: 0,
+          isBinary: false,
+          metaNotes: [],
+          hunks: [],
+        };
+        files.push(curFile);
+      }
+      return curFile;
+    };
+
+    const unquoteDiffPath = (p) => {
+      let s = String(p || '').trim();
+      if (s.startsWith('"') && s.endsWith('"')) s = s.slice(1, -1);
+      if (s.startsWith('a/') || s.startsWith('b/')) s = s.slice(2);
+      return s;
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+
+      if (line.startsWith('diff --git ')) {
+        const m = line.match(/^diff --git\s+(?:"a\/([^"]+)"|a\/(\S+))\s+(?:"b\/([^"]+)"|b\/(\S+))/);
+        const oldP = m ? (m[1] || m[2] || '') : '';
+        const newP = m ? (m[3] || m[4] || '') : '';
+        curFile = {
+          oldPath: oldP,
+          newPath: newP,
+          displayPath: newP || oldP || '变更文件',
+          status: 'M',
+          additions: 0,
+          deletions: 0,
+          isBinary: false,
+          metaNotes: [],
+          hunks: [],
+        };
+        files.push(curFile);
+        curHunk = null;
+        continue;
+      }
+
+      if (!curFile && (line.startsWith('--- ') || line.startsWith('@@ '))) {
+        ensureFile();
+      }
+      if (!curFile) continue;
+
+      if (line.startsWith('new file mode')) {
+        curFile.status = 'A';
+        continue;
+      }
+      if (line.startsWith('deleted file mode')) {
+        curFile.status = 'D';
+        continue;
+      }
+      if (line.startsWith('rename from ')) {
+        curFile.status = 'R';
+        curFile.oldPath = line.slice('rename from '.length).trim();
+        continue;
+      }
+      if (line.startsWith('rename to ')) {
+        curFile.status = 'R';
+        curFile.newPath = line.slice('rename to '.length).trim();
+        curFile.displayPath = curFile.newPath || curFile.displayPath;
+        continue;
+      }
+      if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
+        curFile.isBinary = true;
+        curFile.metaNotes.push('二进制文件变更，不支持行级文本对比');
+        curHunk = null;
+        continue;
+      }
+      if (line.startsWith('--- ')) {
+        const p = line.slice(4).trim();
+        if (p !== '/dev/null') curFile.oldPath = unquoteDiffPath(p);
+        continue;
+      }
+      if (line.startsWith('+++ ')) {
+        const p = line.slice(4).trim();
+        if (p !== '/dev/null') {
+          curFile.newPath = unquoteDiffPath(p);
+          curFile.displayPath = curFile.newPath || curFile.displayPath;
+        }
+        continue;
+      }
+      if (line.startsWith('index ') || line.startsWith('similarity index') || line.startsWith('old mode') || line.startsWith('new mode')) {
+        continue;
+      }
+
+      const hunkMatch = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/);
+      if (hunkMatch) {
+        oldLine = Number.parseInt(hunkMatch[1], 10) || 0;
+        newLine = Number.parseInt(hunkMatch[3], 10) || 0;
+        curHunk = {
+          header: line,
+          rows: [],
+        };
+        curFile.hunks.push(curHunk);
+        continue;
+      }
+
+      if (curHunk) {
+        if (line.startsWith('+')) {
+          curFile.additions++;
+          curHunk.rows.push({
+            type: 'add',
+            oldNum: '',
+            newNum: newLine,
+            sign: '+',
+            text: line.slice(1),
+          });
+          newLine++;
+        } else if (line.startsWith('-')) {
+          curFile.deletions++;
+          curHunk.rows.push({
+            type: 'del',
+            oldNum: oldLine,
+            newNum: '',
+            sign: '-',
+            text: line.slice(1),
+          });
+          oldLine++;
+        } else if (line.startsWith('\\')) {
+          curHunk.rows.push({
+            type: 'meta',
+            oldNum: '',
+            newNum: '',
+            sign: '',
+            text: line,
+          });
+        } else if (line.startsWith(' ') || line === '') {
+          // diff 末尾拆分出的最后一个空行不计入上下文行
+          if (line === '' && i === lines.length - 1) continue;
+          curHunk.rows.push({
+            type: 'ctx',
+            oldNum: oldLine,
+            newNum: newLine,
+            sign: ' ',
+            text: line.startsWith(' ') ? line.slice(1) : line,
+          });
+          oldLine++;
+          newLine++;
+        }
+      }
+    }
+
+    return files;
+  }
+
+  async function renderGitDiffView(panel, tab) {
+    const token = ++tab.diffRenderToken;
+    const reqRoot = tab.root || STATE.currentRoot;
+
+    const shell = document.createElement('div');
+    shell.className = 'diff-shell';
+
+    const topbar = document.createElement('div');
+    topbar.className = 'diff-topbar';
+
+    const infoWrap = document.createElement('div');
+    infoWrap.className = 'diff-topbar-info';
+
+    const branchPill = document.createElement('span');
+    branchPill.className = 'diff-branch-pill';
+    branchPill.textContent = STATE.gitBranch ? `分支 ${STATE.gitBranch}` : 'Git Diff';
+    infoWrap.appendChild(branchPill);
+
+    const summarySpan = document.createElement('span');
+    summarySpan.className = 'diff-summary-counts';
+    summarySpan.textContent = '正在加载变更…';
+    infoWrap.appendChild(summarySpan);
+    topbar.appendChild(infoWrap);
+
+    const actions = document.createElement('div');
+    actions.className = 'diff-topbar-actions';
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'sm-btn';
+    refreshBtn.textContent = '刷新';
+    refreshBtn.addEventListener('click', () => {
+      captureTabScroll(tab);
+      renderTabContent(tab);
+    });
+    actions.appendChild(refreshBtn);
+
+    topbar.appendChild(actions);
+    shell.appendChild(topbar);
+
+    const scrollWrap = document.createElement('div');
+    scrollWrap.className = 'diff-scroll';
+    scrollWrap.innerHTML = '<div class="diff-empty">正在读取未提交 Git Diff…</div>';
+    shell.appendChild(scrollWrap);
+
+    panel.appendChild(shell);
+
     try {
-      await navigator.clipboard.writeText(text);
-      showToast(`已复制引用：${text}`);
-    } catch {
-      showToast(`引用路径：${text}`);
+      const params = { root: reqRoot };
+      if (!tab.isAllDiff && tab.file?.path) {
+        params.path = tab.file.path;
+      }
+      const data = await apiGet('/api/git/diff', params);
+      if (token !== tab.diffRenderToken || !shell.isConnected) return;
+
+      if (data.branch) {
+        branchPill.textContent = `分支 ${data.branch}`;
+      }
+
+      const parsedFiles = parseUnifiedDiff(data.diff || '');
+      let totalAdd = 0;
+      let totalDel = 0;
+      for (const f of parsedFiles) {
+        totalAdd += f.additions;
+        totalDel += f.deletions;
+      }
+
+      summarySpan.innerHTML = '';
+      if (parsedFiles.length > 0) {
+        const countEl = document.createElement('span');
+        countEl.textContent = `${parsedFiles.length} 个文件`;
+        summarySpan.appendChild(countEl);
+        if (totalAdd > 0) {
+          const addEl = document.createElement('span');
+          addEl.className = 'git-stat-add';
+          addEl.textContent = `+${totalAdd}`;
+          summarySpan.appendChild(addEl);
+        }
+        if (totalDel > 0) {
+          const delEl = document.createElement('span');
+          delEl.className = 'git-stat-del';
+          delEl.textContent = `-${totalDel}`;
+          summarySpan.appendChild(delEl);
+        }
+      } else {
+        summarySpan.textContent = '无文本行差异';
+      }
+
+      scrollWrap.innerHTML = '';
+
+      if (data.truncated) {
+        const banner = document.createElement('div');
+        banner.className = 'truncate-banner';
+        banner.textContent = '未提交 Diff 体积较大（超过 1 MB），已自动截断尾部内容。';
+        scrollWrap.appendChild(banner);
+      }
+
+      if (parsedFiles.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'diff-empty';
+        empty.textContent = tab.isAllDiff
+          ? '当前分支工作区干净，暂无未提交的 Diff。'
+          : '该文件当前没有可展示的未提交文本 Diff（可能未修改、为空文件或已暂存还原）。';
+        scrollWrap.appendChild(empty);
+        return;
+      }
+
+      for (const fDiff of parsedFiles) {
+        const card = document.createElement('div');
+        card.className = 'diff-file-card';
+
+        const header = document.createElement('div');
+        header.className = 'diff-file-header';
+
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'diff-file-title';
+
+        const stTag = document.createElement('span');
+        stTag.className = `git-tag git-tag-${fDiff.status}`;
+        stTag.textContent = fDiff.status;
+        titleWrap.appendChild(stTag);
+
+        const pathSpan = document.createElement('span');
+        pathSpan.className = 'diff-file-path';
+        pathSpan.textContent = fDiff.displayPath;
+        pathSpan.title = fDiff.displayPath;
+        titleWrap.appendChild(pathSpan);
+        header.appendChild(titleWrap);
+
+        const rightAct = document.createElement('div');
+        rightAct.className = 'diff-file-actions';
+
+        if (!fDiff.isBinary && (fDiff.additions > 0 || fDiff.deletions > 0)) {
+          const stMini = document.createElement('span');
+          stMini.className = 'git-stat-mini';
+          if (fDiff.additions > 0) {
+            const aEl = document.createElement('span');
+            aEl.className = 'git-stat-add';
+            aEl.textContent = `+${fDiff.additions}`;
+            stMini.appendChild(aEl);
+          }
+          if (fDiff.deletions > 0) {
+            const dEl = document.createElement('span');
+            dEl.className = 'git-stat-del';
+            dEl.textContent = `-${fDiff.deletions}`;
+            stMini.appendChild(dEl);
+          }
+          rightAct.appendChild(stMini);
+        }
+
+        if (tab.isAllDiff && fDiff.displayPath) {
+          const openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'sm-btn';
+          openBtn.textContent = '打开';
+          openBtn.addEventListener('click', () => {
+            const absPath = reqRoot ? `${reqRoot}/${fDiff.displayPath}` : fDiff.displayPath;
+            openFile(absPath, {
+              initialViewMode: 'diff',
+              gitItem: fDiff.status === 'D' ? { name: fDiff.displayPath.split('/').pop(), relPath: fDiff.displayPath, gitStatus: 'D' } : null,
+            });
+          });
+          rightAct.appendChild(openBtn);
+        }
+
+        header.appendChild(rightAct);
+        card.appendChild(header);
+
+        if (fDiff.isBinary || fDiff.hunks.length === 0) {
+          const note = document.createElement('div');
+          note.className = 'diff-empty';
+          note.style.padding = '14px 12px';
+          note.textContent = fDiff.metaNotes[0] || (fDiff.status === 'A' ? '新增空文件' : '文件模式变更或无行内文本变更');
+          card.appendChild(note);
+        } else {
+          const tblWrap = document.createElement('div');
+          tblWrap.className = 'diff-table-wrap';
+
+          const tbl = document.createElement('table');
+          tbl.className = 'diff-table';
+          const tbody = document.createElement('tbody');
+
+          for (const hunk of fDiff.hunks) {
+            const hTr = document.createElement('tr');
+            hTr.className = 'diff-hunk-row';
+            const hTd = document.createElement('td');
+            hTd.colSpan = 4;
+            hTd.textContent = hunk.header;
+            hTr.appendChild(hTd);
+            tbody.appendChild(hTr);
+
+            for (const row of hunk.rows) {
+              const tr = document.createElement('tr');
+              tr.className = `diff-line-${row.type}`;
+
+              if (row.type === 'meta') {
+                const td = document.createElement('td');
+                td.colSpan = 4;
+                td.textContent = row.text;
+                tr.appendChild(td);
+              } else {
+                const tdOld = document.createElement('td');
+                tdOld.className = 'diff-ln';
+                tdOld.textContent = row.oldNum === '' ? '' : String(row.oldNum);
+
+                const tdNew = document.createElement('td');
+                tdNew.className = 'diff-ln';
+                tdNew.textContent = row.newNum === '' ? '' : String(row.newNum);
+
+                const tdSign = document.createElement('td');
+                tdSign.className = 'diff-sign';
+                tdSign.textContent = row.sign;
+
+                const tdCode = document.createElement('td');
+                tdCode.className = 'diff-code';
+                tdCode.textContent = row.text;
+
+                tr.appendChild(tdOld);
+                tr.appendChild(tdNew);
+                tr.appendChild(tdSign);
+                tr.appendChild(tdCode);
+              }
+              tbody.appendChild(tr);
+            }
+          }
+
+          tbl.appendChild(tbody);
+          tblWrap.appendChild(tbl);
+          card.appendChild(tblWrap);
+        }
+
+        scrollWrap.appendChild(card);
+      }
+
+      if (tab.scrollState?.diffTop > 0 || tab.scrollState?.diffLeft > 0) {
+        scrollWrap.scrollTop = tab.scrollState.diffTop || 0;
+        scrollWrap.scrollLeft = tab.scrollState.diffLeft || 0;
+      }
+    } catch (err) {
+      if (token !== tab.diffRenderToken || !shell.isConnected) return;
+      summarySpan.textContent = '读取失败';
+      scrollWrap.innerHTML = `<div class="diff-empty">读取 Diff 失败：${esc(err.message)}</div>`;
     }
   }
 
-  async function runAction(action, targetPath, name = '') {
+  // ---------- 交互动作 ----------
+  async function copyTextReliable(text) {
+    const val = String(text ?? '');
+    if (!val) throw new Error('内容为空');
+
+    if (typeof apiFetch === 'function') {
+      try {
+        await apiPost('/api/action', { action: 'copyText', text: val });
+        return true;
+      } catch {}
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(val);
+        return true;
+      } catch {}
+    }
+
+    if (typeof document !== 'undefined' && document.body) {
+      const ta = document.createElement('textarea');
+      ta.value = val;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+      document.body.appendChild(ta);
+      ta.select?.();
+      let ok = false;
+      try {
+        ok = !!document.execCommand?.('copy');
+      } catch {
+        ok = false;
+      }
+      ta.remove();
+      if (ok) return true;
+    }
+
+    throw new Error('剪贴板写入受限');
+  }
+
+  async function copyRefPath(relPath) {
+    const text = `@${relPath}`;
+    try {
+      await copyTextReliable(text);
+      showToast(`已复制 ${text}，在主对话框 Cmd+V 即可引用`);
+    } catch {
+      showToast(`复制失败，请手动引用：${text}`);
+    }
+  }
+
+  async function runAction(action, targetPath, name = '', rootPath = STATE.currentRoot) {
     try {
       const res = await apiPost('/api/action', {
-        root: STATE.currentRoot,
+        root: rootPath || STATE.currentRoot,
         path: targetPath,
         action,
         name,
@@ -3100,8 +4613,20 @@
   // ---------- 事件绑定 ----------
   function bindEvents() {
     $('workspace-select').addEventListener('change', (e) => {
-      if (e.target.value) switchWorkspace(e.target.value);
+      const val = e.target.value;
+      if (!val) return;
+      if (val.startsWith('branch::')) {
+        checkoutGitBranch(val.slice('branch::'.length));
+        return;
+      }
+      if (val.startsWith('ws::')) {
+        switchWorkspace(val.slice('ws::'.length));
+        return;
+      }
+      switchWorkspace(val);
     });
+
+    $('git-badge')?.addEventListener('click', toggleGitChangesMode);
 
     $('btn-layout-v').addEventListener('click', () => applyLayout('split-v'));
     $('btn-layout-h').addEventListener('click', () => applyLayout('split-h'));
@@ -3159,27 +4684,64 @@
       }, 180);
     });
 
+    $('btn-diff-toggle')?.addEventListener('click', () => {
+      const tab = getActiveTab();
+      if (!tab || tab.isAllDiff || tab.isDeletedGitFile) return;
+      captureTabScroll(tab);
+      if (tab.viewMode === 'diff') {
+        tab.viewMode = tab.prevViewMode || (isRichPreviewable(tab.file) || tab.file.kind === 'image' ? 'preview' : 'edit');
+      } else {
+        tab.prevViewMode = tab.viewMode;
+        tab.viewMode = 'diff';
+      }
+      renderTabContent(tab);
+      restoreTabScroll(tab);
+      renderPreviewHeader();
+    });
+
     $('btn-mode-toggle').addEventListener('click', () => {
-      STATE.viewMode = STATE.viewMode === 'preview' ? 'edit' : 'preview';
-      renderPreview();
+      const tab = getActiveTab();
+      if (!tab || tab.isAllDiff || tab.isDeletedGitFile) return;
+      captureTabScroll(tab);
+      tab.viewMode = tab.viewMode === 'preview' ? 'edit' : 'preview';
+      renderTabContent(tab);
+      restoreTabScroll(tab);
+      renderPreviewHeader();
     });
 
     $('btn-save').addEventListener('click', saveCurrentFile);
     $('btn-copy-ref').addEventListener('click', () => {
-      if (STATE.selectedFile) copyRefPath(STATE.selectedFile.relPath);
+      const tab = getActiveTab();
+      if (tab?.file) copyRefPath(tab.file.relPath);
     });
     $('btn-reveal').addEventListener('click', () => {
-      if (STATE.selectedFile) runAction('reveal', STATE.selectedFile.path);
+      const tab = getActiveTab();
+      if (tab?.file) runAction('reveal', tab.file.path, '', tab.root);
     });
     $('btn-open-ext').addEventListener('click', () => {
-      if (STATE.selectedFile) runAction('openExternal', STATE.selectedFile.path);
+      const tab = getActiveTab();
+      if (tab?.file) runAction('openExternal', tab.file.path, '', tab.root);
     });
     $('btn-open-native').addEventListener('click', () => {
-      if (STATE.selectedFile?.uri && window.sidecar?.ui?.toggleAuxPane) {
-        window.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri: STATE.selectedFile.uri });
+      const tab = getActiveTab();
+      if (tab?.file?.uri && window.sidecar?.ui?.toggleAuxPane) {
+        window.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri: tab.file.uri });
       }
     });
-    $('btn-close-preview')?.addEventListener('click', closePreview);
+    $('btn-close-all-tabs')?.addEventListener('click', closeAllTabs);
+
+    $('tab-bar')?.addEventListener(
+      'wheel',
+      (e) => {
+        const bar = $('tab-bar');
+        if (!bar) return;
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          bar.scrollLeft += e.deltaY;
+          e.preventDefault();
+        }
+      },
+      { passive: false }
+    );
 
     // Lightbox 放大预览控制
     $('lb-close')?.addEventListener('click', closeLightbox);
@@ -3201,6 +4763,21 @@
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && LIGHTBOX_STATE.open) {
         closeLightbox();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        const tab = getActiveTab();
+        if (!tab?.file) return;
+        const canToggleMode =
+          isRichPreviewable(tab.file) ||
+          (tab.file.kind === 'image' && tab.file.ext === '.svg' && typeof tab.file.content === 'string');
+        const isEditableText =
+          (tab.file.kind === 'text' && !tab.file.truncated && (!canToggleMode || tab.viewMode === 'edit')) ||
+          (tab.file.kind === 'image' && tab.file.ext === '.svg' && tab.viewMode === 'edit');
+        if (isEditableText) {
+          e.preventDefault();
+          saveTab(tab);
+        }
       }
     });
   }
@@ -3235,7 +4812,15 @@
       parseAndSanitizeSvg,
       sanitizeHtmlString,
       renderMarkdownInto,
+      parseUnifiedDiff,
+      toggleGitChangesMode,
+      checkoutGitBranch,
+      openAllGitDiffTab,
       openFile,
+      activateTab,
+      closeTab,
+      closeAllTabs,
+      getOpenTabs: () => STATE.tabs,
       renderPdfPreview,
       closePreview,
     };

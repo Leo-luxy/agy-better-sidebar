@@ -6,7 +6,7 @@
   <title>Better Sidebar · 文件工作台</title>
   <script src="/preload.js"></script>
   <link rel="stylesheet" href="/vendor/katex/katex.min.css">
-  <link rel="stylesheet" href="/styles.css?v=20261208c">
+  <link rel="stylesheet" href="/styles.css?v=20261209a">
 </head>
 <body>
   <div id="app" class="app layout-split-h">
@@ -43,18 +43,7 @@
       </div>
     </header>
 
-    <!-- 搜索栏与新建输入条 -->
-    <div class="subbar">
-      <label class="search-box">
-        <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
-          <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
-          <path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-        </svg>
-        <input id="search-input" type="search" placeholder="搜索工作区文件…" autocomplete="off">
-      </label>
-      <span id="workspace-path-label" class="workspace-path-label" title=""></span>
-    </div>
-
+    <!-- 新建输入条 -->
     <div id="inline-create" class="inline-create hidden">
       <span id="inline-create-label" class="inline-create-label">新建文件：</span>
       <input id="inline-create-input" type="text" placeholder="输入名称后按回车确认" autocomplete="off">
@@ -66,6 +55,15 @@
     <main id="workbench" class="workbench">
       <!-- 左侧/上方：文件树 -->
       <section id="tree-pane" class="tree-pane" aria-label="工作区文件树">
+        <div class="tree-search">
+          <label class="search-box">
+            <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+            <input id="search-input" type="search" placeholder="搜索文件…" aria-label="搜索工作区文件" autocomplete="off">
+          </label>
+        </div>
         <div id="tree-list" class="tree-list" role="tree"></div>
       </section>
 
@@ -143,6 +141,6 @@
   <script src="/vendor/katex/mhchem.min.js"></script>
   <script src="/vendor/marked/marked.min.js"></script>
   <script src="/vendor/dompurify/purify.min.js"></script>
-  <script src="/app.js?v=20261208d"></script>
+  <script src="/app.js?v=20261209a"></script>
 </body>
 </html>

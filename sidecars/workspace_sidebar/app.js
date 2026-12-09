@@ -421,8 +421,8 @@
     STATE.lastTreeSig = '';
     STATE.lastGitSig = '';
     $('search-input').value = '';
-    $('workspace-path-label').textContent = rootPath;
-    $('workspace-path-label').title = rootPath;
+    const wsSelect = $('workspace-select');
+    if (wsSelect) wsSelect.title = rootPath ? `当前工作区：${rootPath}` : '切换工作区或 Git 分支';
     renderWorkspaceSelect();
     updateGitBadge();
     await refreshTree(true);

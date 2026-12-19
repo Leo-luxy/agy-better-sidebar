@@ -19,6 +19,20 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
+import {
+  MAX_TEXT_BYTES,
+  MAX_UNTRACKED_DIFF_BYTES,
+  TRUNCATED_TEXT_BYTES,
+  atomicWriteTextFile,
+  buildUntrackedUnifiedDiff,
+  isValidBranchName,
+  looksBinary,
+  parseNumstatOutput,
+  readTextPreviewSafe,
+  registerRoot,
+  resolveInsideRoot,
+  searchWorkspace,
+} from './core.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const OFFICE_SCRIPT = join(__dirname, 'office_preview.py');
@@ -87,26 +101,8 @@ const MIME_TYPES = {
   '.htm': 'text/html; charset=utf-8',
 };
 
-const SKIP_SEARCH_DIRS = new Set([
-  'node_modules',
-  '.git',
-  '__pycache__',
-  '.venv',
-  'venv',
-  '.next',
-  '.nuxt',
-  'dist',
-  'build',
-  '.DS_Store',
-]);
-
-const MAX_TEXT_BYTES = 2 * 1024 * 1024; // 2 MB
-const TRUNCATED_TEXT_BYTES = 200 * 1024; // 200 KB
 const MAX_MEDIA_BYTES = 50 * 1024 * 1024; // 50 MB
 const MAX_IMAGE_TRANSCODE_BYTES = 200 * 1024 * 1024; // 200 MB，兼容高分辨率科研 TIFF
-
-/** 已登记的工作区根目录缓存，保证 /api/raw 等 GET 接口也仅服务工作区内的文件。 */
-const registeredRoots = new Set();
 
 function pickPython() {
   const candidates = [];
@@ -142,63 +138,6 @@ function uriToPath(raw) {
     }
   }
   return isAbsolute(trimmed) ? resolve(trimmed) : null;
-}
-
-function isSensitiveRoot(absPath) {
-  const home = homedir();
-  const blocked = [
-    join(home, '.ssh'),
-    join(home, '.gnupg'),
-    join(home, '.aws'),
-    join(home, '.kube'),
-  ];
-  return blocked.some((b) => absPath === b || absPath.startsWith(b + sep));
-}
-
-function registerRoot(dirPath) {
-  if (!dirPath || !isAbsolute(dirPath)) return null;
-  const abs = resolve(dirPath);
-  if (isSensitiveRoot(abs)) return null;
-  try {
-    const st = statSync(abs);
-    if (!st.isDirectory()) return null;
-    const real = realpathSync(abs);
-    registeredRoots.add(abs);
-    registeredRoots.add(real);
-    return abs;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * 校验目标路径位于指定工作区根目录内，防止目录穿越。
- */
-function resolveInsideRoot(rootPath, targetPath) {
-  if (!rootPath || !targetPath) return null;
-  const validRoot = registerRoot(rootPath);
-  if (!validRoot) return null;
-  const absTarget = resolve(validRoot, targetPath);
-  if (absTarget !== validRoot && !absTarget.startsWith(validRoot + sep)) {
-    return null;
-  }
-  let realRoot;
-  try {
-    realRoot = realpathSync(validRoot);
-  } catch {
-    return null;
-  }
-  if (existsSync(absTarget)) {
-    try {
-      const realTarget = realpathSync(absTarget);
-      if (realTarget !== realRoot && !realTarget.startsWith(realRoot + sep)) {
-        return null;
-      }
-    } catch {
-      return null;
-    }
-  }
-  return { root: validRoot, target: absTarget };
 }
 
 function execFileAsync(file, args, options = {}) {
@@ -499,7 +438,6 @@ async function transcodeImageToPng(target, stat, frame = 1, maxDim = 2400) {
 const gitSummaryCache = new Map();
 const GIT_CACHE_TTL_MS = 1500;
 const MAX_DIFF_TEXT_CHARS = 1024 * 1024;
-const MAX_UNTRACKED_DIFF_BYTES = 512 * 1024;
 
 function invalidateGitCache(root) {
   if (!root) return;
@@ -554,39 +492,6 @@ async function getGitBranchInfo(root) {
     branches.unshift(branch);
   }
   return { isGitRepo: true, branch, branches };
-}
-
-function parseNumstatOutput(stdout, map) {
-  for (const line of (stdout || '').split('\n')) {
-    if (!line) continue;
-    const parts = line.split('\t');
-    if (parts.length < 3) continue;
-    const addRaw = parts[0].trim();
-    const delRaw = parts[1].trim();
-    let filePart = parts.slice(2).join('\t').trim();
-    if (filePart.includes(' => ')) {
-      filePart = filePart.replace(/\{[^}]*?\s=>\s([^}]*?)\}/g, '$1');
-      if (filePart.includes(' => ')) {
-        filePart = filePart.split(' => ').pop().trim();
-      }
-    }
-    if (filePart.startsWith('"') && filePart.endsWith('"')) {
-      filePart = filePart.slice(1, -1);
-    }
-    const isBinary = addRaw === '-' || delRaw === '-';
-    const additions = isBinary ? 0 : Number.parseInt(addRaw, 10) || 0;
-    const deletions = isBinary ? 0 : Number.parseInt(delRaw, 10) || 0;
-    const prev = map.get(filePart);
-    if (prev) {
-      map.set(filePart, {
-        additions: prev.additions + additions,
-        deletions: prev.deletions + deletions,
-        isBinary: prev.isBinary || isBinary,
-      });
-    } else {
-      map.set(filePart, { additions, deletions, isBinary });
-    }
-  }
 }
 
 async function getGitNumstatMap(root, hasHead) {
@@ -744,32 +649,6 @@ async function getGitStatus(root, force = false) {
   return getGitSummary(root, force);
 }
 
-function buildUntrackedUnifiedDiff(relPath, targetPath) {
-  if (!existsSync(targetPath)) return '';
-  let st;
-  try {
-    st = statSync(targetPath);
-  } catch {
-    return '';
-  }
-  if (!st.isFile()) return '';
-  if (st.size > MAX_UNTRACKED_DIFF_BYTES) {
-    return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,1 @@\n+ [新文件体积 ${Math.round(st.size / 1024)} KB，超过 512 KB 阈值，已省略行级 Diff]\n`;
-  }
-  const buf = readFileSync(targetPath);
-  if (looksBinary(buf)) {
-    return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\nBinary files /dev/null and b/${relPath} differ\n`;
-  }
-  const text = buf.toString('utf-8').replace(/\r\n?/g, '\n');
-  if (text.length === 0) {
-    return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n`;
-  }
-  const lines = text.split('\n');
-  if (text.endsWith('\n')) lines.pop();
-  const body = lines.map((l) => `+${l}`).join('\n');
-  return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n${body}\n`;
-}
-
 async function getGitDiffText(root, targetRelPath = '') {
   const summary = await getGitSummary(root, true);
   if (!summary.isGitRepo) {
@@ -917,67 +796,6 @@ function listDirectory(root, dir, showHidden, gitStatuses) {
     return a.name.localeCompare(b.name, 'zh-CN', { sensitivity: 'base' });
   });
   return items;
-}
-
-function searchWorkspace(root, query, showHidden) {
-  const q = query.trim().toLowerCase();
-  if (!q) return [];
-  const results = [];
-  const queue = [root];
-  let visited = 0;
-  const maxVisited = 6000;
-  const maxResults = 150;
-
-  while (queue.length > 0 && visited < maxVisited && results.length < maxResults) {
-    const current = queue.shift();
-    let entries;
-    try {
-      entries = readdirSync(current, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const ent of entries) {
-      if (visited >= maxVisited || results.length >= maxResults) break;
-      visited++;
-      const name = ent.name;
-      if (name === '.DS_Store' || SKIP_SEARCH_DIRS.has(name)) continue;
-      if (!showHidden && name.startsWith('.')) continue;
-
-      const fullPath = join(current, name);
-      const relPath = relative(root, fullPath).split(sep).join('/');
-      const isDir = ent.isDirectory();
-      if (isDir) queue.push(fullPath);
-
-      if (name.toLowerCase().includes(q) || relPath.toLowerCase().includes(q)) {
-        let size = 0;
-        let mtime = 0;
-        try {
-          const st = statSync(fullPath);
-          size = st.size;
-          mtime = st.mtimeMs;
-        } catch {}
-        results.push({
-          name,
-          path: fullPath,
-          relPath,
-          uri: pathToFileURL(fullPath).href,
-          isDir,
-          ext: isDir ? '' : extname(name).toLowerCase(),
-          size,
-          mtime,
-        });
-      }
-    }
-  }
-  return results;
-}
-
-function looksBinary(buf) {
-  const len = Math.min(buf.length, 8192);
-  for (let i = 0; i < len; i++) {
-    if (buf[i] === 0) return true;
-  }
-  return false;
 }
 
 const app = new SidecarApp();
@@ -1207,7 +1025,7 @@ app.api(
         contentType: 'application/json',
       });
     }
-    if (!targetBranch || targetBranch.startsWith('-')) {
+    if (!isValidBranchName(targetBranch)) {
       return new Response(JSON.stringify({ error: '无效的分支名称' }), {
         status: 400,
         contentType: 'application/json',
@@ -1348,26 +1166,14 @@ app.api(
       }
     }
 
-    // 文本或二进制检测
-    if (st.size > MAX_TEXT_BYTES) {
-      const fd = readFileSync(target);
-      if (looksBinary(fd)) {
-        return { ...baseInfo, kind: 'binary', reason: '二进制文件不支持直接文本预览。' };
-      }
-      const slice = fd.subarray(0, TRUNCATED_TEXT_BYTES).toString('utf-8');
-      return { ...baseInfo, kind: 'text', content: slice, truncated: true };
-    }
-
-    const buf = readFileSync(target);
-    if (looksBinary(buf)) {
-      return { ...baseInfo, kind: 'binary', reason: '二进制文件不支持直接文本预览。' };
-    }
-
+    // 文本或二进制检测（大文件仅读取头部片段并保护多字节 UTF-8 边界）
+    const preview = readTextPreviewSafe(target, {
+      maxBytes: MAX_TEXT_BYTES,
+      truncatedBytes: TRUNCATED_TEXT_BYTES,
+    });
     return {
       ...baseInfo,
-      kind: 'text',
-      content: buf.toString('utf-8'),
-      truncated: false,
+      ...preview,
     };
   },
   'GET'
@@ -1674,7 +1480,14 @@ app.api(
     if (!resolved) {
       return new Response(JSON.stringify({ error: '非法路径' }), { status: 400, contentType: 'application/json' });
     }
-    writeFileSync(resolved.target, content, 'utf-8');
+    try {
+      atomicWriteTextFile(resolved.target, content, { allowedRoot: resolved.root });
+    } catch (err) {
+      return new Response(JSON.stringify({ error: err.message || '保存文件失败' }), {
+        status: 400,
+        contentType: 'application/json',
+      });
+    }
     invalidateGitCache(resolved.root);
     const st = statSync(resolved.target);
     return { ok: true, size: st.size, mtime: st.mtimeMs };

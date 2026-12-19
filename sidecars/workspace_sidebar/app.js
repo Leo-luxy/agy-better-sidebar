@@ -186,9 +186,19 @@
       method: 'POST',
       body: JSON.stringify(body),
     });
-    const json = await res.json();
-    if (!res.ok) throw new Error(json.error || `请求失败 (${res.status})`);
-    return json;
+    const rawText = await res.text();
+    let json = null;
+    try {
+      json = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      json = null;
+    }
+    if (!res.ok) {
+      const err = new Error(json?.error || `请求失败 (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+    return json ?? {};
   }
 
   function isRichPreviewable(file) {

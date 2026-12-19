@@ -1,7 +1,7 @@
 {
   "name": "better-sidebar",
   "displayName": "Better Sidebar",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "工作区文件树与多格式实时预览/编辑工作台（适配自 dsh-better-sidebar）：在右侧栏常态显示当前工作区目录树、Git 状态及 Markdown/代码/图片/HTML/CSV/PDF/Office 实时预览与在线编辑。",
   "logo": "assets/logo.svg",
   "author": {

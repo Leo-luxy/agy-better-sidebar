@@ -7,6 +7,7 @@
   <img src="https://img.shields.io/badge/Antigravity-2.0%2B-0ea5e9.svg" alt="Antigravity 2.0+" />
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A518-339933.svg" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-64748b.svg" alt="Cross Platform" />
+  <a href="https://www.agensi.io/r/LEOLU?to=/skills/workspace-multiformat-inspector-office-csv-md-tiff&utm_source=github"><img src="https://img.shields.io/badge/Agensi-Free%20SKILL.md-7c3aed.svg" alt="Agensi Free SKILL.md" /></a>
 </p>
 
 <p>
@@ -16,6 +17,8 @@
 </div>
 
 **Better Sidebar** is a workspace file explorer, Git status monitor, and multi-format live preview/editor workbench running natively in the **Google Antigravity 2.0** Auxiliary Pane.
+
+> **Using Claude Code, Cursor, Codex CLI, Copilot, or Gemini CLI?** Get the standalone cross-agent `SKILL.md` edition (**Workspace Multiformat Inspector (Office, CSV, MD & TIFF)**) on Agensi: **[Install Free Skill](https://www.agensi.io/r/LEOLU?to=/skills/workspace-multiformat-inspector-office-csv-md-tiff&utm_source=github)** · **[All Skills (agensi.io/r/LEOLU)](https://www.agensi.io/r/LEOLU?to=/creators/leo-lu&utm_source=github)**
 
 ---
 

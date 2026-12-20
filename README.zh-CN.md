@@ -7,6 +7,7 @@
   <img src="https://img.shields.io/badge/Antigravity-2.0%2B-0ea5e9.svg" alt="Antigravity 2.0+" />
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A518-339933.svg" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-64748b.svg" alt="Cross Platform" />
+  <a href="https://www.agensi.io/r/LEOLU?to=/skills/workspace-multiformat-inspector-office-csv-md-tiff&utm_source=github"><img src="https://img.shields.io/badge/Agensi-免费%20SKILL.md-7c3aed.svg" alt="Agensi 免费 SKILL.md" /></a>
 </p>
 
 <p>
@@ -16,6 +17,8 @@
 </div>
 
 **Better Sidebar** 是一款专为 **Google Antigravity 2.0** 右侧辅助面板（Auxiliary Pane）打造的工作区文件树、Git 状态监控与多格式实时预览/编辑工作台插件。
+
+> **使用 Claude Code、Cursor、Codex CLI、Copilot 或 Gemini CLI？** 可在 Agensi 免费获取跨 20+ 智能体通用的独立 `SKILL.md` 版本（**Workspace Multiformat Inspector (Office, CSV, MD & TIFF)**）：**[免费直达该技能](https://www.agensi.io/r/LEOLU?to=/skills/workspace-multiformat-inspector-office-csv-md-tiff&utm_source=github)** · **[全部技能商店 (agensi.io/r/LEOLU)](https://www.agensi.io/r/LEOLU?to=/creators/leo-lu&utm_source=github)**
 
 ---
 
